@@ -112,15 +112,17 @@ class PetkitSmartModeSwitch(PetkitModeSwitchBase):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable smart mode."""
-        current_power = self.coordinator.current_data.get("status", {}).get("power_status", POWER_ON)
-        await self.coordinator.async_set_device_mode(current_power, MODE_SMART)
+        await self.coordinator.async_set_device_mode(
+            self.coordinator.power_for_mode_change, MODE_SMART
+        )
         self.coordinator.device._mode = MODE_SMART
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable smart mode (switch to normal mode)."""
-        current_power = self.coordinator.current_data.get("status", {}).get("power_status", POWER_ON)
-        await self.coordinator.async_set_device_mode(current_power, MODE_NORMAL)
+        await self.coordinator.async_set_device_mode(
+            self.coordinator.power_for_mode_change, MODE_NORMAL
+        )
         self.coordinator.device._mode = MODE_NORMAL
         self.async_write_ha_state()
 

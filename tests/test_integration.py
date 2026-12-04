@@ -200,3 +200,83 @@ async def test_power_and_mode_entities_are_unavailable_until_the_status_is_known
     await hass.async_block_till_done()
     for entity_id in entity_ids:
         assert hass.states.get(entity_id).state != "unavailable"
+
+
+def _sent_mode_payload(producer) -> list[int]:
+    sent = Utils.parse_bytearray(producer.await_args.args[0])
+    assert sent["cmd"] == 220
+    return list(sent["data"])
+
+
+async def _smart_mode_switch(hass, loaded_entry) -> str:
+    from homeassistant.helpers import entity_registry as er
+
+    coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
+    coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+    return next(
+        entity.entity_id
+        for entity in er.async_entries_for_config_entry(er.async_get(hass), loaded_entry.entry_id)
+        if entity.domain == "switch" and entity.unique_id.endswith("_smart_mode")
+    )
+
+
+async def test_w5_mode_write_sends_power_and_mode(hass, loaded_entry):
+    coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
+    producer = make_writable(coordinator)
+    coordinator.device.status_received = True
+
+    await coordinator.async_set_device_mode(1, 1)
+    assert _sent_mode_payload(producer) == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("state", "mode", "payload"),
+    [
+        (1, 1, [1, 1, 1]),  # normal, running
+        (1, 2, [1, 1, 2]),  # smart, running on its timer
+        (0, 2, [0, 0, 2]),  # off: suspended too
+        (1, 0, [1, 1, 1]),  # mode 0 (reported while smart mode sleeps) is never sent
+    ],
+)
+async def test_ctw3_mode_write_sends_power_suspend_and_mode(
+    hass, loaded_entry, state, mode, payload
+):
+    """Issue #25: with [power, mode] the Eversweet Max 2 kept smart mode on."""
+    coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
+    producer = make_writable(coordinator)
+    coordinator.device.device_type = 24
+    coordinator.device.status_received = True
+
+    await coordinator.async_set_device_mode(state, mode)
+    assert _sent_mode_payload(producer) == payload
+
+
+async def test_ctw3_smart_mode_off_keeps_the_fountain_running(hass, loaded_entry):
+    """The CTW3 can report power 0 while smart mode sleeps; normal mode must still run."""
+    coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
+    producer = make_writable(coordinator)
+    coordinator.device.device_type = 24
+    coordinator.device.status_received = True
+    coordinator.device._power_status = 0
+    coordinator.device._mode = 2
+    entity_id = await _smart_mode_switch(hass, loaded_entry)
+
+    await hass.services.async_call(
+        "switch", "turn_off", {"entity_id": entity_id}, blocking=True
+    )
+    assert _sent_mode_payload(producer) == [1, 1, 1]
+
+
+async def test_w5_smart_mode_change_keeps_the_power_state(hass, loaded_entry):
+    coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
+    producer = make_writable(coordinator)
+    coordinator.device.status_received = True
+    coordinator.device._power_status = 0
+    coordinator.device._mode = 1
+    entity_id = await _smart_mode_switch(hass, loaded_entry)
+
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": entity_id}, blocking=True
+    )
+    assert _sent_mode_payload(producer) == [0, 2]

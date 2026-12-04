@@ -22,6 +22,9 @@ from .const import (
     CONF_UPDATE_INTERVAL,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
+    MODE_NORMAL,
+    MODE_SMART,
+    POWER_ON,
     is_supported_device_name,
 )
 from .ha_bluetooth_adapter import HABluetoothAdapter
@@ -536,7 +539,29 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="status_not_received"
             )
-        await self.commands.set_device_mode(state, mode)
+        if not self.is_ctw3:
+            await self.commands.set_device_mode(state, mode)
+            return
+        # The CTW3 takes [power, suspend, mode]. With only [power, mode] it
+        # keeps its mode, so smart mode could not be turned off. Suspend 1 runs
+        # the pump (normal, or smart on its own timer); it is 0 when powering off.
+        if mode not in (MODE_NORMAL, MODE_SMART):
+            mode = MODE_NORMAL
+        await self.commands.set_device_mode(
+            state, mode, suspend=1 if state == POWER_ON else 0
+        )
+
+    @property
+    def power_for_mode_change(self) -> int:
+        """Return the power state to send with a mode change.
+
+        A mode change keeps the current power state. On the CTW3 it always
+        runs: its status can report power 0 while smart mode sleeps, and
+        sending that back would switch the fountain off.
+        """
+        if self.is_ctw3:
+            return POWER_ON
+        return self.current_data.get("status", {}).get("power_status", POWER_ON)
 
     async def async_reset_filter(self) -> None:
         await self.commands.set_reset_filter()
