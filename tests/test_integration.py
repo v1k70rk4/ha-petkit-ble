@@ -17,7 +17,16 @@ from custom_components.petkit_ble import (
 from custom_components.petkit_ble.const import DOMAIN
 from custom_components.petkit_ble.PetkitW5BLEMQTT.utils import Utils
 
-from .conftest import ADDRESS, frame, make_writable, registry_device_id, w5_config_payload
+from .conftest import (
+    ADDRESS,
+    CTW3_CONFIG,
+    CTW3_STATE,
+    CTW3_STATUS,
+    frame,
+    make_writable,
+    registry_device_id,
+    w5_config_payload,
+)
 
 
 
@@ -92,13 +101,209 @@ async def test_config_write_is_refused_while_disconnected(hass, loaded_entry):
     producer.assert_not_awaited()
 
 
-async def test_config_write_is_refused_on_ctw3(hass, loaded_entry):
+async def _ctw3_with_config(hass, loaded_entry, config=CTW3_CONFIG):
+    """A connected CTW3 that has answered CMD 211; return it and the write queue mock."""
     coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
     producer = make_writable(coordinator)
     coordinator.device.device_type = 24
-    with pytest.raises(HomeAssistantError):
+    coordinator.device.config_received = False
+    await coordinator.event_handlers.handle_notification("s", frame(211, list(config)))
+    return coordinator, producer
+
+
+def _sent_config(producer) -> list[int]:
+    sent = Utils.parse_bytearray(producer.await_args.args[0])
+    assert sent["cmd"] == 221
+    return list(sent["data"])
+
+
+@pytest.mark.parametrize(
+    ("override", "index", "value"),
+    [
+        ({"smart_time_on": 5}, 0, 5),
+        ({"smart_time_off": 10}, 1, 10),
+        ({"led_switch": 0}, 6, 0),
+        ({"led_brightness": 3}, 7, 3),
+        ({"do_not_disturb_switch": 1}, 8, 1),
+        ({"is_locked": 1}, 9, 1),
+    ],
+)
+async def test_ctw3_config_write_resends_the_config_it_reported(
+    hass, loaded_entry, override, index, value
+):
+    """The CTW3 write is its own 12 byte CMD 211 answer with one byte changed."""
+    coordinator, producer = await _ctw3_with_config(hass, loaded_entry)
+    assert coordinator.config_writable is True
+
+    await coordinator.async_update_config(**override)
+
+    expected = list(CTW3_CONFIG)
+    expected[index] = value
+    assert _sent_config(producer) == expected
+
+
+async def test_ctw3_set_device_config_service_uses_the_ctw3_layout(hass, loaded_entry):
+    coordinator, producer = await _ctw3_with_config(hass, loaded_entry)
+
+    await hass.services.async_call(
+        DOMAIN,
+        "set_device_config",
+        {
+            "device_id": registry_device_id(hass, loaded_entry),
+            "do_not_disturb": True,
+            "smart_time_off": 20,
+        },
+        blocking=True,
+    )
+
+    assert _sent_config(producer) == [3, 20, 0, 60, 7, 8, 1, 1, 1, 0, 1, 0]
+
+
+@pytest.mark.parametrize("length", [9, 10, 11])
+async def test_ctw3_config_write_waits_for_all_twelve_bytes(hass, loaded_entry, length):
+    """A shorter answer leaves bytes of the write unknown, so nothing is sent."""
+    coordinator, producer = await _ctw3_with_config(hass, loaded_entry, CTW3_CONFIG[:length])
+
+    assert coordinator.config_writable is False
+    with pytest.raises(HomeAssistantError) as err:
         await coordinator.async_update_config(is_locked=1)
+    assert err.value.translation_key == "config_not_received"
     producer.assert_not_awaited()
+
+
+async def test_ctw3_has_no_led_and_do_not_disturb_times(hass, loaded_entry):
+    coordinator, producer = await _ctw3_with_config(hass, loaded_entry)
+
+    assert coordinator.schedule_writable is False
+    with pytest.raises(HomeAssistantError) as err:
+        await coordinator.async_update_config(led_on_byte1=1, led_on_byte2=224)
+    assert err.value.translation_key == "config_write_unsupported"
+    producer.assert_not_awaited()
+
+
+@pytest.mark.parametrize("brightness", [0, 4, 80])
+async def test_ctw3_led_brightness_has_three_levels(hass, loaded_entry, brightness):
+    coordinator, producer = await _ctw3_with_config(hass, loaded_entry)
+
+    with pytest.raises(ServiceValidationError) as err:
+        await coordinator.async_update_config(led_brightness=brightness)
+    assert err.value.translation_key == "led_brightness_out_of_range"
+    assert err.value.translation_placeholders == {"min": "1", "max": "3"}
+    producer.assert_not_awaited()
+
+
+async def test_ctw3_config_entities_are_available_and_the_time_entities_are_not(
+    hass, loaded_entry
+):
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    for entity in er.async_entries_for_config_entry(registry, loaded_entry.entry_id):
+        if entity.domain == "time" and entity.disabled_by:
+            registry.async_update_entity(entity.entity_id, disabled_by=None)
+    await hass.config_entries.async_reload(loaded_entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator, _ = await _ctw3_with_config(hass, loaded_entry)
+    coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+
+    states = {
+        entity.unique_id.split("_", 1)[1]: hass.states.get(entity.entity_id)
+        for entity in er.async_entries_for_config_entry(registry, loaded_entry.entry_id)
+        if entity.domain in ("switch", "number", "time")
+    }
+    assert states["led_switch"].state == "on"
+    assert states["child_lock"].state == "off"
+    assert states["dnd_switch"].state == "off"
+    assert states["smart_work_minutes"].state == "3"
+    assert states["smart_sleep_minutes"].state == "3"
+
+    brightness = states["led_brightness"]
+    assert brightness.state == "1"
+    assert (brightness.attributes["min"], brightness.attributes["max"]) == (1, 3)
+    assert "unit_of_measurement" not in brightness.attributes
+
+    times = [state for key, state in states.items() if key.endswith("_time")]
+    assert len(times) == 4
+    assert all(state.state == "unavailable" for state in times)
+
+
+async def test_w5_led_brightness_stays_a_percentage(hass, loaded_entry):
+    from homeassistant.helpers import entity_registry as er
+
+    coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
+    make_writable(coordinator)
+    coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+
+    entity_id = next(
+        entity.entity_id
+        for entity in er.async_entries_for_config_entry(er.async_get(hass), loaded_entry.entry_id)
+        if entity.unique_id.endswith("_led_brightness")
+    )
+    brightness = hass.states.get(entity_id)
+    assert (brightness.attributes["min"], brightness.attributes["max"]) == (0, 100)
+    assert brightness.attributes["unit_of_measurement"] == "%"
+
+
+CTW3_CONTEXT = {"alias": "W5C", "device_type": 24, "name": "Petkit_CTW3_100"}
+CTW3_CONFIG_VALUES = {
+    "smart_time_on": 3,
+    "smart_time_off": 3,
+    "battery_working_time": 60,
+    "battery_sleep_time": 1800,
+    "led_switch": 1,
+    "led_brightness": 1,
+    "do_not_disturb_switch": 0,
+    "is_locked": 0,
+    "smart_inductive_switch": 1,
+    "battery_inductive_switch": 0,
+}
+
+
+def test_ctw3_status_frame_carries_the_config_after_the_30_byte_state():
+    """Issue #25: the config was read 4 bytes early (112 / 7 instead of 3 / 3)."""
+    from custom_components.petkit_ble.PetkitW5BLEMQTT.parsers import Parsers
+
+    assert len(CTW3_STATUS) == 42
+    status = Parsers.device_status(CTW3_STATUS, CTW3_CONTEXT)
+    config = Parsers.device_configuration(CTW3_CONFIG, CTW3_CONTEXT)
+
+    for key, value in CTW3_CONFIG_VALUES.items():
+        assert status[key] == value, key
+        assert config[key] == value, key
+    assert (status["power_status"], status["suspend_status"], status["mode"]) == (1, 1, 2)
+    assert status["pump_runtime"] == 16080
+    assert status["filter_percentage"] == 1.0
+    # Smart mode 3 min on / 3 min off: a full filter lasts 60 days, not 30.
+    assert status["filter_time_left"] == 60
+
+
+def test_ctw3_status_frame_with_a_26_byte_state():
+    """Older firmware: the config follows a 26 byte state."""
+    from custom_components.petkit_ble.PetkitW5BLEMQTT.parsers import Parsers
+
+    status = Parsers.device_status(CTW3_STATUS[:26] + CTW3_CONFIG, CTW3_CONTEXT)
+    for key, value in CTW3_CONFIG_VALUES.items():
+        assert status[key] == value, key
+
+
+def test_ctw3_status_frame_without_a_config_reports_none_of_it():
+    from custom_components.petkit_ble.PetkitW5BLEMQTT.parsers import Parsers
+
+    status = Parsers.device_status(CTW3_STATUS[:30], CTW3_CONTEXT)
+    assert "error" not in status
+    assert status["mode"] == 2
+    assert not CTW3_CONFIG_VALUES.keys() & status.keys()
+
+
+def test_ctw3_state_and_status_report_the_filter_the_same_way():
+    from custom_components.petkit_ble.PetkitW5BLEMQTT.parsers import Parsers
+
+    state = Parsers.device_state(CTW3_STATE, CTW3_CONTEXT)
+    status = Parsers.device_status(CTW3_STATUS, CTW3_CONTEXT)
+    assert state["filter_percentage"] == status["filter_percentage"] == 1.0
 
 
 async def test_config_write_resends_the_values_the_device_reported(hass, loaded_entry):

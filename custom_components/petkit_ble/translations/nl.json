@@ -219,13 +219,16 @@
       "message": "De fontein heeft zijn instellingen nog niet doorgegeven. Probeer het opnieuw zodra hij verbonden is."
     },
     "config_write_unsupported": {
-      "message": "Instellingen wijzigen wordt voor dit fonteinmodel nog niet ondersteund."
+      "message": "Deze instelling kan op dit fonteinmodel niet worden gewijzigd."
     },
     "model_unknown": {
       "message": "Het model van de fontein is nog niet bekend. Probeer het over een paar minuten opnieuw."
     },
     "status_not_received": {
       "message": "De fontein heeft zijn aan/uit-status en modus nog niet doorgegeven. Probeer het opnieuw zodra hij verbonden is."
+    },
+    "led_brightness_out_of_range": {
+      "message": "De led-helderheid van deze fontein ligt tussen {min} en {max}."
     }
   },
   "issues": {

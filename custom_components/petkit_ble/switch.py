@@ -132,7 +132,7 @@ class PetkitConfigSwitch(PetkitSwitchBase):
 
     @property
     def available(self) -> bool:
-        """Unavailable until the device config is known (and never on CTW3)."""
+        """Unavailable until the device config is known on this connection."""
         return super().available and self.coordinator.config_writable
 
     async def _send_config(self, **overrides) -> None:

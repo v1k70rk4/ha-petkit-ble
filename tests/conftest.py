@@ -40,6 +40,14 @@ def w5_status_payload(*, pump_runtime: int = 3600, pump_runtime_today: int = 600
     ]
 
 
+# Frames of an Eversweet Max 2 (CTW3, firmware 1.111), from the log in issue #25.
+CTW3_CONFIG = bytes.fromhex("0303003c0708010100000100")
+CTW3_STATE = bytes.fromhex("01010202000000000000003ed5640100009a9b001401108c640070075707")
+CTW3_STATUS = bytes.fromhex(
+    "01010202000000000000003ed0640100009a96001407108f640070075f07" + CTW3_CONFIG.hex()
+)
+
+
 def registry_device_id(hass, config_entry) -> str:
     """Return the device registry id of the fountain of this entry."""
     device = dr.async_get(hass).async_get_device_by_identifier(

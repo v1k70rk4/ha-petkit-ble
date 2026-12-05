@@ -11,7 +11,7 @@ from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth.active_update_processor import ActiveBluetoothProcessorCoordinator
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import UpdateFailed
@@ -36,6 +36,20 @@ from .PetkitW5BLEMQTT.parsers import Parsers
 from .PetkitW5BLEMQTT.utils import Utils
 
 _LOGGER = logging.getLogger(__name__)
+
+# The settings a CTW3 config write can change (see Parsers.ctw3_configuration).
+CTW3_CONFIG_FIELDS = frozenset(
+    {
+        "smart_time_on",
+        "smart_time_off",
+        "led_switch",
+        "led_brightness",
+        "do_not_disturb_switch",
+        "is_locked",
+    }
+)
+# The CTW3 has three LED brightness levels.
+CTW3_LED_BRIGHTNESS_RANGE = (1, 3)
 
 # Placeholder serial used until the device answers CMD 213.
 FALLBACK_SERIAL_PREFIX = "PETKIT_"
@@ -568,7 +582,7 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
 
     @property
     def is_ctw3(self) -> bool:
-        """Return True for the CTW3 (Eversweet Max), whose config layout differs."""
+        """Return True for the CTW3 (Eversweet Max), whose frames differ."""
         return Parsers._is_ctw3(
             {"device_type": self.device.device_type, "name": self.device.name}
         )
@@ -580,21 +594,31 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
             self._model_identified
             and bool(self.device.device_type)
             and self.device.config_received
-            and not self.is_ctw3
             and bool(self.ble_manager.connected_devices.get(self.address))
         )
+
+    @property
+    def schedule_writable(self) -> bool:
+        """Return True when the LED and do not disturb times can be written.
+
+        The CTW3 config has no such times.
+        """
+        return self.config_writable and not self.is_ctw3
+
+    @property
+    def led_brightness_range(self) -> tuple[int, int]:
+        """Return the lowest and highest LED brightness of this model."""
+        return CTW3_LED_BRIGHTNESS_RANGE if self.is_ctw3 else (0, 100)
 
     def _ensure_config_writable(self) -> None:
         """Refuse a config write that would send wrong or default settings."""
         if not self._model_identified:
-            # Could still be a CTW3, whose config must not be written.
+            # Could still be a CTW3, whose config has a different layout.
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="model_unknown"
             )
-        if self.is_ctw3 or not self.device.device_type:
-            # The CTW3 reports its config in a different layout (battery work
-            # and sleep times); the W4/W5 write layout would corrupt it. A
-            # model that is in no table has no known write layout at all.
+        if not self.device.device_type:
+            # A model that is in no table has no known write layout.
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="config_write_unsupported"
             )
@@ -607,13 +631,45 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
                 translation_domain=DOMAIN, translation_key="config_not_received"
             )
 
-    async def async_set_device_config(self, config_data: list) -> None:
-        self._ensure_config_writable()
-        await self.commands.set_device_config(config_data)
+    def _ctw3_config_data(self, overrides: dict[str, int]) -> list[int]:
+        """Return the CTW3 config (12 bytes) with the overrides applied.
+
+        The CTW3 layout is the one it reports in CMD 211: battery work and
+        sleep times instead of the LED and do not disturb times, and two
+        inductive switch bytes at the end.
+        """
+        unsupported = overrides.keys() - CTW3_CONFIG_FIELDS
+        if unsupported:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="config_write_unsupported"
+            )
+        low, high = CTW3_LED_BRIGHTNESS_RANGE
+        if not low <= overrides.get("led_brightness", low) <= high:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="led_brightness_out_of_range",
+                translation_placeholders={"min": str(low), "max": str(high)},
+            )
+        config = {**self.device.config, **overrides}
+        return [
+            config["smart_time_on"],
+            config["smart_time_off"],
+            *config["battery_working_time"].to_bytes(2, "big"),
+            *config["battery_sleep_time"].to_bytes(2, "big"),
+            config["led_switch"],
+            config["led_brightness"],
+            config["do_not_disturb_switch"],
+            config["is_locked"],
+            config["smart_inductive_switch"],
+            config["battery_inductive_switch"],
+        ]
 
     async def async_update_config(self, **overrides) -> None:
         """Update device config with overrides, keeping everything else unchanged."""
         self._ensure_config_writable()
+        if self.is_ctw3:
+            await self.commands.set_device_config(self._ctw3_config_data(overrides))
+            return
         config = self.device.config
         config_data = [
             overrides.get("smart_time_on", config.get("smart_time_on", 30)),
@@ -631,7 +687,7 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
             overrides.get("dnd_off_byte2", config.get("dnd_off_byte2", 0)),
             overrides.get("is_locked", config.get("is_locked", 0)),
         ]
-        await self.async_set_device_config(config_data)
+        await self.commands.set_device_config(config_data)
 
     async def async_request_refresh(self) -> None:
         """On-demand refresh (e.g. after a switch toggle)."""
