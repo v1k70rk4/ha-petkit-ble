@@ -300,7 +300,6 @@ reconnection flow. Set the levels back to `warning` / `info` when done.
 ## Known Limitations
 
 - Device supports only one active BLE connection — the official Petkit app and this integration cannot be used simultaneously
-- CTW3-specific entities (pet detection, AC power, etc.) are disabled by default — enable them manually if your device supports them
 - The fountain's Bluetooth link is neither paired nor encrypted, so anyone in radio range can control it while nothing else holds its single connection — see [SECURITY.md](SECURITY.md#what-the-fountain-itself-does-not-protect)
 
 ---
