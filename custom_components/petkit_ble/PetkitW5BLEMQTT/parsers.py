@@ -183,6 +183,9 @@ class Parsers:
             config = Parsers.ctw3_configuration(data[config_start:config_start + 12])
             if "error" in config:
                 config = {}
+            # A short tail must not blank what the CMD 211 answer reported: a
+            # config write resends those bytes.
+            config = {key: value for key, value in config.items() if value is not None}
             smart_time_on = config.get("smart_time_on", 0)
             smart_time_off = config.get("smart_time_off", 0)
 

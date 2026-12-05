@@ -48,6 +48,19 @@ CTW3_CONFIG_FIELDS = frozenset(
         "is_locked",
     }
 )
+# Every value a CTW3 config write sends.
+CTW3_CONFIG_LAYOUT = (
+    "smart_time_on",
+    "smart_time_off",
+    "battery_working_time",
+    "battery_sleep_time",
+    "led_switch",
+    "led_brightness",
+    "do_not_disturb_switch",
+    "is_locked",
+    "smart_inductive_switch",
+    "battery_inductive_switch",
+)
 # The CTW3 has three LED brightness levels.
 CTW3_LED_BRIGHTNESS_RANGE = (1, 3)
 
@@ -651,11 +664,17 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
                 translation_placeholders={"min": str(low), "max": str(high)},
             )
         config = {**self.device.config, **overrides}
+        if any(config[field] is None for field in CTW3_CONFIG_LAYOUT):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="config_not_received"
+            )
         return [
             config["smart_time_on"],
             config["smart_time_off"],
-            *config["battery_working_time"].to_bytes(2, "big"),
-            *config["battery_sleep_time"].to_bytes(2, "big"),
+            # Masked: the times are parsed as signed shorts, and the bytes
+            # the fountain reported must go back unchanged.
+            *(config["battery_working_time"] & 0xFFFF).to_bytes(2, "big"),
+            *(config["battery_sleep_time"] & 0xFFFF).to_bytes(2, "big"),
             config["led_switch"],
             config["led_brightness"],
             config["do_not_disturb_switch"],

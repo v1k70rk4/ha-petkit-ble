@@ -485,3 +485,48 @@ async def test_w5_smart_mode_change_keeps_the_power_state(hass, loaded_entry):
         "switch", "turn_on", {"entity_id": entity_id}, blocking=True
     )
     assert _sent_mode_payload(producer) == [0, 2]
+
+
+async def test_ctw3_config_write_resends_battery_times_with_the_high_bit_set(
+    hass, loaded_entry
+):
+    """The times are parsed as signed shorts; FF FF must not break the write."""
+    reported = bytes([3, 3, 0xFF, 0xFF, 0x80, 0x00, 1, 1, 0, 0, 1, 0])
+    coordinator, producer = await _ctw3_with_config(hass, loaded_entry, reported)
+
+    await coordinator.async_update_config(is_locked=1)
+
+    expected = list(reported)
+    expected[9] = 1
+    assert _sent_config(producer) == expected
+
+
+@pytest.mark.parametrize("tail_length", [9, 10, 11])
+async def test_ctw3_short_status_tail_keeps_the_reported_config(
+    hass, loaded_entry, tail_length
+):
+    """A CMD 230 frame with a short config must not blank the child lock or the switches."""
+    coordinator, producer = await _ctw3_with_config(hass, loaded_entry)
+    short_status = CTW3_STATUS[:26] + CTW3_CONFIG[:tail_length]
+
+    await coordinator.event_handlers.handle_notification("s", frame(230, list(short_status)))
+
+    config = coordinator.device.config
+    assert config["is_locked"] == 0
+    assert config["smart_inductive_switch"] == 1
+    assert config["battery_inductive_switch"] == 0
+
+    await coordinator.async_update_config(led_switch=0)
+    expected = list(CTW3_CONFIG)
+    expected[6] = 0
+    assert _sent_config(producer) == expected
+
+
+async def test_ctw3_config_write_never_sends_an_unknown_byte(hass, loaded_entry):
+    coordinator, producer = await _ctw3_with_config(hass, loaded_entry)
+    coordinator.device._battery_inductive_switch = None
+
+    with pytest.raises(HomeAssistantError) as err:
+        await coordinator.async_update_config(is_locked=1)
+    assert err.value.translation_key == "config_not_received"
+    producer.assert_not_awaited()
