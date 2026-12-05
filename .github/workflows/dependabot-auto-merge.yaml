@@ -1,8 +1,11 @@
 name: Dependabot auto-merge
 
-# pull_request_target gives Dependabot PRs a token that can approve and merge.
+# Dependabot's pull requests come from this repository, so on pull_request the
+# permissions below give them a token that can approve and merge. A pull request
+# from a fork only ever gets a read-only token. GitHub blocks pull_request_target
+# on public repositories by default (since 2026-12-02), and it is not needed here.
 # The PR's code is never checked out or run here.
-on: pull_request_target
+on: pull_request
 
 permissions:
   contents: write
