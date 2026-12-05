@@ -44,8 +44,8 @@ class PetkitTimeBase(CoordinatorEntity[PetkitBLECoordinator], TimeEntity):
 
     @property
     def available(self) -> bool:
-        """Unavailable until the device config is known (and never on CTW3)."""
-        return super().available and self.coordinator.config_writable
+        """Unavailable until the device config is known; the CTW3 has no such times."""
+        return super().available and self.coordinator.schedule_writable
 
     def _get_device_id(self) -> str:
         if self.coordinator.device.serial != "Uninitialized":

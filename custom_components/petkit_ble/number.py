@@ -40,7 +40,7 @@ class PetkitNumberBase(CoordinatorEntity[PetkitBLECoordinator], NumberEntity):
 
     @property
     def available(self) -> bool:
-        """Unavailable until the device config is known (and never on CTW3)."""
+        """Unavailable until the device config is known on this connection."""
         return super().available and self.coordinator.config_writable
 
     def _get_device_id(self) -> str:
@@ -66,17 +66,27 @@ class PetkitNumberBase(CoordinatorEntity[PetkitBLECoordinator], NumberEntity):
 class PetkitLedBrightnessNumber(PetkitNumberBase):
     """LED brightness number entity."""
 
-    _attr_native_min_value = 0
-    _attr_native_max_value = 100
     _attr_native_step = 1
     _attr_mode = NumberMode.SLIDER
     _attr_icon = "mdi:brightness-6"
-    _attr_native_unit_of_measurement = "%"
 
     def __init__(self, coordinator: PetkitBLECoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{self._get_device_id()}_led_brightness"
         self._attr_translation_key = "led_brightness"
+
+    @property
+    def native_min_value(self) -> float:
+        return self.coordinator.led_brightness_range[0]
+
+    @property
+    def native_max_value(self) -> float:
+        return self.coordinator.led_brightness_range[1]
+
+    @property
+    def native_unit_of_measurement(self) -> str | None:
+        """A percentage, except on the CTW3, which has three levels."""
+        return None if self.coordinator.is_ctw3 else "%"
 
     @property
     def native_value(self) -> float | None:

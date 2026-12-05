@@ -96,7 +96,12 @@ class EventHandlers:
             # Writes resend every field, so only a complete answer (child lock
             # byte included) makes them safe; a short one blocks them again.
             if cmd == 211:
-                self.device.config_received = data.get("is_locked") is not None
+                required = ["is_locked"]
+                if Parsers._is_ctw3(self._parser_context()):
+                    required += ["smart_inductive_switch", "battery_inductive_switch"]
+                self.device.config_received = all(
+                    data.get(key) is not None for key in required
+                )
             if cmd in (210, 230) and "power_status" in data and "mode" in data:
                 self.device.status_received = True
 

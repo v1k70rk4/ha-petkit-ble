@@ -219,13 +219,16 @@
       "message": "Az itató még nem küldte el a beállításait. Próbáld újra, ha már csatlakozott."
     },
     "config_write_unsupported": {
-      "message": "Ennél az itatótípusnál a beállítások módosítása még nem támogatott."
+      "message": "Ez a beállítás ezen az itatómodellen nem módosítható."
     },
     "model_unknown": {
       "message": "Az itató típusa még nem ismert. Próbáld újra néhány perc múlva."
     },
     "status_not_received": {
       "message": "Az itató még nem küldte el a bekapcsolt állapotát és a módját. Próbáld újra, ha már csatlakozott."
+    },
+    "led_brightness_out_of_range": {
+      "message": "Ennek az itatónak a LED-fényereje {min} és {max} között állítható."
     }
   },
   "issues": {

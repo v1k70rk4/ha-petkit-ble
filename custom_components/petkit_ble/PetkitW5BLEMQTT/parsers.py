@@ -58,7 +58,8 @@ class Parsers:
                 "low_battery": data[7],
                 "warning_filter": data[8],
                 "pump_runtime": Utils.bytes_to_integer(data[9:13]),
-                "filter_percentage": data[13],
+                # A share (0-1), like the status frame and the other models.
+                "filter_percentage": data[13] / 100.0,
                 "running_status": data[14],
                 "pump_runtime_today": Utils.bytes_to_integer(data[15:19]),
                 "detect_status": data[19],
@@ -82,31 +83,39 @@ class Parsers:
                 "running_status": Utils.byte_to_integer(data[11]),
             }
 
+    # CTW3 configuration: the CMD 211 answer, and the tail of its CMD 230 frame.
+    # The same 12 bytes go back in a config write (CMD 221):
+    #   [smart on, smart off, battery work (2), battery sleep (2), LED switch,
+    #    LED brightness, do not disturb, child lock, smart inductive switch,
+    #    battery inductive switch]
+    # The last three are None when a shorter answer does not carry them.
+    @staticmethod
+    def ctw3_configuration(data):
+        if len(data) < 9:
+            return {"error": "Insufficient data length for CTW3 configuration"}
+        battery_working_time = Utils.bytes_to_short(data[2:4])
+        battery_sleep_time = Utils.bytes_to_short(data[4:6])
+
+        return {
+            "smart_time_on": data[0],
+            "smart_time_off": data[1],
+            "battery_working_time": battery_working_time,
+            "battery_time_on": Utils.minutes_to_timestamp(battery_working_time),
+            "battery_sleep_time": battery_sleep_time,
+            "battery_time_off": Utils.minutes_to_timestamp(battery_sleep_time),
+            "led_switch": data[6],
+            "led_brightness": data[7],
+            "do_not_disturb_switch": data[8],
+            "is_locked": data[9] if len(data) > 9 else None,
+            "smart_inductive_switch": data[10] if len(data) > 10 else None,
+            "battery_inductive_switch": data[11] if len(data) > 11 else None,
+        }
+
     # Get device configuration
     @staticmethod
     def device_configuration(data, alias):
         if Parsers._is_ctw3(alias):
-            if len(data) < 9:
-                return {"error": "Insufficient data length for CTW3 configuration"}
-            battery_working_time = Utils.bytes_to_short(data[2:4])
-            battery_sleep_time = Utils.bytes_to_short(data[4:6])
-
-            is_locked = 0
-            if len(data) > 9:
-                is_locked = data[9]
-
-            return {
-                "smart_time_on": data[0],
-                "smart_time_off": data[1],
-                "battery_working_time": battery_working_time,
-                "battery_time_on": Utils.minutes_to_timestamp(battery_working_time),
-                "battery_sleep_time": battery_sleep_time,
-                "battery_time_off": Utils.minutes_to_timestamp(battery_sleep_time),
-                "led_switch": data[6],
-                "led_brightness": data[7],
-                "do_not_disturb_switch": data[8],
-                "is_locked": is_locked,
-            }
+            return Parsers.ctw3_configuration(data)
         else:
             if len(data) < 13:
                 return {"error": "Insufficient data length for device configuration"}
@@ -167,11 +176,18 @@ class Parsers:
             pump_runtime = Utils.bytes_to_integer(data[9:13])
             pump_runtime_today = Utils.bytes_to_integer(data[15:19])
 
-            smart_time_on = data[26] if len(data) > 26 else 0
-            smart_time_off = data[27] if len(data) > 27 else 0
-            led_switch = data[28] if len(data) > 28 else None
-            led_brightness = data[29] if len(data) > 29 else None
-            dnd_switch = data[34] if len(data) > 34 else None
+            # The frame is the state (CMD 210) followed by the configuration
+            # (CMD 211). The state is 30 bytes on current firmware, 26 on
+            # older ones; a 42 byte frame is 30 + 12.
+            config_start = 30 if len(data) >= 42 else 26
+            config = Parsers.ctw3_configuration(data[config_start:config_start + 12])
+            if "error" in config:
+                config = {}
+            # A short tail must not blank what the CMD 211 answer reported: a
+            # config write resends those bytes.
+            config = {key: value for key, value in config.items() if value is not None}
+            smart_time_on = config.get("smart_time_on", 0)
+            smart_time_off = config.get("smart_time_off", 0)
 
             filter_time_left, purified_water, purified_water_today, energy_consumed = Utils.calculate_values(
                 mode, filter_percentage, smart_time_on, smart_time_off, device_alias, pump_runtime_today, pump_runtime
@@ -196,11 +212,7 @@ class Parsers:
                 "battery_voltage": Utils.bytes_to_short(data[22:24]),
                 "battery_percentage": data[24],
                 "module_status": data[25],
-                "smart_time_on": smart_time_on,
-                "smart_time_off": smart_time_off,
-                "led_switch": led_switch,
-                "led_brightness": led_brightness,
-                "do_not_disturb_switch": dnd_switch,
+                **config,
                 "pump_runtime_readable": Utils.get_timestamp_days(pump_runtime),
                 "pump_runtime_today_readable": Utils.get_timestamp_hours(pump_runtime_today),
                 "filter_time_left": filter_time_left,

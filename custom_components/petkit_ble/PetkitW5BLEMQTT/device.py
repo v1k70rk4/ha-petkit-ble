@@ -31,6 +31,10 @@ class Device:
         self._low_battery = None
         self._battery_working_time = 0
         self._battery_sleep_time = 0
+        # CTW3 only: the last two bytes of its config. None until reported;
+        # a config write resends them, so it waits for them.
+        self._smart_inductive_switch = None
+        self._battery_inductive_switch = None
         self._battery_time_on = 0
         self._battery_time_off = 0
         self._energy_consumed = None
@@ -155,7 +159,12 @@ class Device:
             "dnd_on_byte2": self._dnd_on_byte2,
             "dnd_off_byte1": self._dnd_off_byte1,
             "dnd_off_byte2": self._dnd_off_byte2,
-            "is_locked": self._is_locked
+            "is_locked": self._is_locked,
+            # CTW3 only
+            "battery_working_time": self._battery_working_time,
+            "battery_sleep_time": self._battery_sleep_time,
+            "smart_inductive_switch": self._smart_inductive_switch,
+            "battery_inductive_switch": self._battery_inductive_switch,
         }
         
     @property

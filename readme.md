@@ -133,7 +133,7 @@ connection at a time.
 
 | Control | Range | Mode |
 |---------|-------|------|
-| LED brightness | 0–100 % | slider |
+| LED brightness | 0–100 % (levels 1–3 on the Eversweet Max / Max 2) | slider |
 | Smart mode work time | 1–120 min | box |
 | Smart mode sleep time | 1–120 min | box |
 
@@ -145,7 +145,7 @@ connection at a time.
 - LED on time / LED off time
 - DND start time / DND end time
 
-*Disabled by default — enable in entity settings.*
+*Disabled by default — enable in entity settings. Not available on the Eversweet Max / Max 2 (CTW3), which has no such times.*
 
 </details>
 

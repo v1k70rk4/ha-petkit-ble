@@ -219,13 +219,16 @@
       "message": "The fountain has not reported its settings yet. Try again once it is connected."
     },
     "config_write_unsupported": {
-      "message": "Changing settings is not supported on this fountain model yet."
+      "message": "This setting cannot be changed on this fountain model."
     },
     "model_unknown": {
       "message": "The fountain model is not known yet. Try again in a few minutes."
     },
     "status_not_received": {
       "message": "The fountain has not reported its power and mode yet. Try again once it is connected."
+    },
+    "led_brightness_out_of_range": {
+      "message": "The LED brightness of this fountain is between {min} and {max}."
     }
   },
   "issues": {

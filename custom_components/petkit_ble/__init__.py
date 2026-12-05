@@ -111,33 +111,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def handle_set_device_config(call: ServiceCall) -> None:
         """Handle the set device config service call."""
         for coord in _get_coordinators_from_service_call(hass, call):
-            current_config = coord.device.config
-
-            smart_time_on = call.data.get("smart_time_on", current_config.get("smart_time_on", 30))
-            smart_time_off = call.data.get("smart_time_off", current_config.get("smart_time_off", 60))
-            led_brightness = call.data.get("led_brightness", current_config.get("led_brightness", 80))
-            led_switch = int(call.data.get("led_switch", current_config.get("led_switch", 1)))
-            do_not_disturb = int(call.data.get("do_not_disturb", current_config.get("do_not_disturb_switch", 0)))
-            is_locked = int(call.data.get("is_locked", current_config.get("is_locked", 0)))
-
-            config_data = [
-                smart_time_on,
-                smart_time_off,
-                led_switch,
-                led_brightness,
-                current_config.get("led_on_byte1", 0),
-                current_config.get("led_on_byte2", 0),
-                current_config.get("led_off_byte1", 0),
-                current_config.get("led_off_byte2", 0),
-                do_not_disturb,
-                current_config.get("dnd_on_byte1", 0),
-                current_config.get("dnd_on_byte2", 0),
-                current_config.get("dnd_off_byte1", 0),
-                current_config.get("dnd_off_byte2", 0),
-                is_locked,
-            ]
-
-            await coord.async_set_device_config(config_data)
+            # Only what the call names is changed; the coordinator resends the
+            # rest as the fountain reported it, in the layout of its model.
+            overrides = {
+                field: int(call.data[key])
+                for key, field in (
+                    ("smart_time_on", "smart_time_on"),
+                    ("smart_time_off", "smart_time_off"),
+                    ("led_brightness", "led_brightness"),
+                    ("led_switch", "led_switch"),
+                    ("do_not_disturb", "do_not_disturb_switch"),
+                    ("is_locked", "is_locked"),
+                )
+                if key in call.data
+            }
+            await coord.async_update_config(**overrides)
             await coord.async_request_refresh()
 
     # Admin-only: these services change device settings directly, so a
