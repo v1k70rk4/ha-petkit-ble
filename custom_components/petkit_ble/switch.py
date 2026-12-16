@@ -203,6 +203,11 @@ class PetkitChildLockSwitch(PetkitConfigSwitch):
         self._attr_icon = "mdi:lock"
 
     @property
+    def available(self) -> bool:
+        """Unavailable on firmware whose config has no child lock byte."""
+        return super().available and self.coordinator.child_lock_writable
+
+    @property
     def is_on(self) -> bool | None:
         locked = self.coordinator.current_data.get("status", {}).get("is_locked")
         return locked == 1 if locked is not None else None

@@ -5,6 +5,9 @@ class Device:
         # True once the device has answered CMD 211, so a config write never
         # sends defaults in place of the real settings.
         self.config_received = False
+        # Whether the W4/W5 config (CMD 211) carries the child lock byte. Older
+        # firmware leaves it out; the config write then leaves it out too.
+        self.child_lock_supported = False
         # True once a status frame (CMD 210 or 230) has arrived on the current
         # connection. A power or mode write (CMD 220) sends both values, so it
         # waits for the real ones instead of the initial zeros.

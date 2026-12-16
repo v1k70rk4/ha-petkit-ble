@@ -26,6 +26,11 @@ def w5_config_payload(*, is_locked: int | None = 0) -> list[int]:
     return payload
 
 
+# CMD 211 answer of an Eversweet 3 Pro (W4X, firmware 2.47): 13 bytes, no child
+# lock byte. Smart mode 3 / 10 minutes.
+W4X_247_CONFIG = bytes.fromhex("030a0102000005a00005280100")
+
+
 def w5_status_payload(*, pump_runtime: int = 3600, pump_runtime_today: int = 600) -> list[int]:
     """CMD 230 payload of a W4/W5 (29 bytes)."""
     return [
@@ -67,6 +72,7 @@ def make_writable(coordinator) -> AsyncMock:
     coordinator._model_identified = True
     coordinator.ble_manager.connected_devices[ADDRESS] = client
     coordinator.device.config_received = True
+    coordinator.device.child_lock_supported = True
     coordinator.ble_manager.message_producer = AsyncMock()
     coordinator.async_request_refresh = AsyncMock()
     return coordinator.ble_manager.message_producer

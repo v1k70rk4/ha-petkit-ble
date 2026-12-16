@@ -93,15 +93,28 @@ class EventHandlers:
             if cmd in [66, 210, 211, 230]:
                 data = self._hold_lifetime_totals(data)
                 self.device.status = data
-            # Writes resend every field, so only a complete answer (child lock
-            # byte included) makes them safe; a short one blocks them again.
+            # Writes resend every field, so only a complete answer makes them
+            # safe; a short one blocks them again.
             if cmd == 211:
-                required = ["is_locked"]
                 if Parsers._is_ctw3(self._parser_context()):
-                    required += ["smart_inductive_switch", "battery_inductive_switch"]
-                self.device.config_received = all(
-                    data.get(key) is not None for key in required
-                )
+                    required = [
+                        "is_locked",
+                        "smart_inductive_switch",
+                        "battery_inductive_switch",
+                    ]
+                    self.device.config_received = all(
+                        data.get(key) is not None for key in required
+                    )
+                else:
+                    # The W4/W5 answer is 13 bytes, plus a child lock byte on
+                    # firmware that has one; older firmware (W4X 2.47) always
+                    # answers 13. A shorter frame never gets here. Without the
+                    # byte the write leaves it out as well, so it cannot clear
+                    # a lock it does not know.
+                    self.device.child_lock_supported = (
+                        data.get("is_locked") is not None
+                    )
+                    self.device.config_received = True
             if cmd in (210, 230) and "power_status" in data and "mode" in data:
                 self.device.status_received = True
 

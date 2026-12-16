@@ -619,6 +619,17 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
         return self.config_writable and not self.is_ctw3
 
     @property
+    def child_lock_writable(self) -> bool:
+        """Return True when the child lock can be written.
+
+        Older W4/W5 firmware (W4X 2.47) reports no child lock byte in its
+        config; the CTW3 config always carries one.
+        """
+        return self.config_writable and (
+            self.is_ctw3 or self.device.child_lock_supported
+        )
+
+    @property
     def led_brightness_range(self) -> tuple[int, int]:
         """Return the lowest and highest LED brightness of this model."""
         return CTW3_LED_BRIGHTNESS_RANGE if self.is_ctw3 else (0, 100)
@@ -689,6 +700,10 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
         if self.is_ctw3:
             await self.commands.set_device_config(self._ctw3_config_data(overrides))
             return
+        if "is_locked" in overrides and not self.device.child_lock_supported:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="config_write_unsupported"
+            )
         config = self.device.config
         config_data = [
             overrides.get("smart_time_on", config.get("smart_time_on", 30)),
@@ -704,8 +719,11 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
             overrides.get("dnd_on_byte2", config.get("dnd_on_byte2", 0)),
             overrides.get("dnd_off_byte1", config.get("dnd_off_byte1", 0)),
             overrides.get("dnd_off_byte2", config.get("dnd_off_byte2", 0)),
-            overrides.get("is_locked", config.get("is_locked", 0)),
         ]
+        # Firmware that reports no child lock byte gets none back, as it
+        # sent its config: 13 bytes.
+        if self.device.child_lock_supported:
+            config_data.append(overrides.get("is_locked", config.get("is_locked", 0)))
         await self.commands.set_device_config(config_data)
 
     async def async_request_refresh(self) -> None:

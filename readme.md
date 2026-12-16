@@ -301,6 +301,7 @@ reconnection flow. Set the levels back to `warning` / `info` when done.
 
 - Device supports only one active BLE connection — the official Petkit app and this integration cannot be used simultaneously
 - The fountain's Bluetooth link is neither paired nor encrypted, so anyone in radio range can control it while nothing else holds its single connection — see [SECURITY.md](SECURITY.md#what-the-fountain-itself-does-not-protect)
+- Older firmware (Eversweet 3 Pro 2.47) reports no child lock in its settings, so the child lock switch stays unavailable there; the other settings work
 
 ---
 
