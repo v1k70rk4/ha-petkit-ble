@@ -6,11 +6,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from custom_components.petkit_ble.ha_bluetooth_adapter import HABluetoothAdapter
+from custom_components.petkit_ble.ha_bluetooth_adapter import (
+    ADVERTISEMENT_MAX_AGE,
+    HOLD_OFF_AFTER,
+    HOLD_OFF_MAX,
+    HOLD_OFF_START,
+    HABluetoothAdapter,
+)
 from custom_components.petkit_ble.PetkitW5BLEMQTT.device import Device
 from custom_components.petkit_ble.PetkitW5BLEMQTT.event_handlers import EventHandlers
 
-from .conftest import ADDRESS, frame
+from .conftest import ADDRESS, advertisement, frame
 
 ADAPTER = "custom_components.petkit_ble.ha_bluetooth_adapter"
 
@@ -211,3 +217,85 @@ async def test_connect_resets_the_status_received_flag(adapter, device):
     client.disconnect = AsyncMock()
     await _connect(adapter, client)
     assert device.status_received is False
+
+
+async def test_no_connection_attempt_without_a_recent_advertisement(adapter, fountain_advertising):
+    """A fountain heard only now and again must not tie up the adapter."""
+    fountain_advertising.side_effect = lambda *a, **k: advertisement(age=ADVERTISEMENT_MAX_AGE + 1)
+    with (
+        patch(f"{ADAPTER}.bluetooth.async_ble_device_from_address", return_value=MagicMock()),
+        patch(f"{ADAPTER}.establish_connection", AsyncMock()) as establish,
+    ):
+        assert await adapter.connect_device(ADDRESS) is False
+        fountain_advertising.side_effect = lambda *a, **k: None
+        assert await adapter.connect_device(ADDRESS) is False
+
+    establish.assert_not_awaited()
+    assert adapter.connection_attempts == 2
+
+
+async def test_failed_connects_in_a_row_hold_off_the_next_attempts(adapter):
+    clock = [1000.0]
+    client = MagicMock()
+    establish = AsyncMock(side_effect=OSError("out of slots"))
+
+    async def attempt():
+        return await adapter.connect_device(ADDRESS)
+
+    with (
+        patch(f"{ADAPTER}.bluetooth.MONOTONIC_TIME", side_effect=lambda: clock[0]),
+        patch(f"{ADAPTER}.bluetooth.async_last_service_info", side_effect=lambda *a, **k: MagicMock(time=clock[0])),
+        patch(f"{ADAPTER}.bluetooth.async_ble_device_from_address", return_value=MagicMock()),
+        patch(f"{ADAPTER}.establish_connection", establish),
+    ):
+        for _ in range(HOLD_OFF_AFTER - 1):
+            assert await attempt() is False
+        assert adapter.hold_off_remaining() == 0
+        assert await attempt() is False
+        assert establish.await_count == HOLD_OFF_AFTER
+        assert adapter.hold_off_remaining() == HOLD_OFF_START
+
+        # Skipped without touching the radio while the hold-off runs.
+        clock[0] += HOLD_OFF_START - 1
+        assert await attempt() is False
+        assert establish.await_count == HOLD_OFF_AFTER
+
+        # The next failure doubles the wait, up to the maximum.
+        clock[0] += 1
+        assert await attempt() is False
+        assert adapter.hold_off_remaining() == 2 * HOLD_OFF_START
+        for _ in range(10):
+            clock[0] += adapter.hold_off_remaining()
+            assert await attempt() is False
+        assert adapter.hold_off_remaining() == HOLD_OFF_MAX
+
+        # A connection ends the hold-off and starts counting from zero.
+        clock[0] += HOLD_OFF_MAX
+        establish.side_effect = None
+        establish.return_value = client
+        assert await attempt() is True
+    assert adapter.hold_off_remaining() == 0
+    assert adapter._failed_connects == 0
+
+
+async def test_reconnect_loop_sleeps_through_the_hold_off(adapter):
+    sleeps: list[float] = []
+
+    async def connect(address):
+        if sleeps:
+            adapter.connected_devices[address] = MagicMock()
+            return True
+        return False
+
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    with (
+        patch.object(adapter, "connect_device", side_effect=connect),
+        patch.object(adapter, "start_notifications", AsyncMock(return_value=True)),
+        patch.object(adapter, "hold_off_remaining", return_value=120.0),
+        patch(f"{ADAPTER}.asyncio.sleep", side_effect=sleep),
+    ):
+        assert await adapter._reconnection_loop(ADDRESS) is True
+
+    assert sleeps == [120.0]

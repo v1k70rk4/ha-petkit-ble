@@ -28,6 +28,18 @@ RESET_EVERY = 50
 # failing (or has just restarted) adds load where it can least take it.
 NOTIFY_FAILURE_DELAY = 10.0
 
+# Only connect to a fountain that has advertised this recently. One out of
+# range, or in range only now and again (a neighbour's), fails every attempt,
+# and each failed attempt holds the host's Bluetooth adapter for up to a
+# minute: other devices on that adapter cannot connect meanwhile.
+ADVERTISEMENT_MAX_AGE = 60.0  # seconds
+# After this many failed connection attempts in a row, wait before the next
+# one: HOLD_OFF_START seconds at first, doubling up to HOLD_OFF_MAX. A
+# successful connection ends the wait.
+HOLD_OFF_AFTER = 5
+HOLD_OFF_START = 30.0
+HOLD_OFF_MAX = 300.0
+
 class ConnectionStatus(Enum):
     DISCONNECTED = "disconnected"
     CONNECTING = "connecting"
@@ -59,6 +71,10 @@ class HABluetoothAdapter:
         # The attempt count at the last BLE reset, so each multiple of
         # RESET_EVERY resets once.
         self._last_reset_at = 0
+        # Connection attempts that reached the radio and failed, in a row, and
+        # the monotonic time before which no further attempt is made.
+        self._failed_connects = 0
+        self._hold_off_until = 0.0
         # Reconnects started from the write path. They are tracked so that an
         # unload can cancel them; an untracked one would keep reconnecting and
         # hold the fountain's only connection after the entry is gone.
@@ -164,6 +180,23 @@ class HABluetoothAdapter:
                     self.logger.warning(f"Device not found after {self._connection_attempts} attempts")
                 return False
 
+            # Neither check uses the radio, so a fountain that cannot be
+            # reached leaves the adapter to the other devices.
+            if not self._advertised_recently(address):
+                self._connection_attempts += 1
+                self.logger.debug(
+                    "%s has not advertised in the last %ss; not connecting",
+                    address, int(ADVERTISEMENT_MAX_AGE),
+                )
+                return False
+            if self.hold_off_remaining() > 0:
+                self._connection_attempts += 1
+                self.logger.debug(
+                    "Waiting %.0fs before the next connection attempt",
+                    self.hold_off_remaining(),
+                )
+                return False
+
             def _on_disconnect(disconnected_client) -> None:
                 # Fires on a clean disconnect — drop the stale client so the next
                 # poll/consumer cycle triggers reconnection instead of writing to a
@@ -220,10 +253,13 @@ class HABluetoothAdapter:
             self._connection_attempts = 0
             # A new outage starts counting from zero, resets included.
             self._last_reset_at = 0
+            self._failed_connects = 0
+            self._hold_off_until = 0.0
             return True
 
         except asyncio.TimeoutError:
             self._connection_attempts += 1
+            self._note_failed_connect()
             self.logger.debug("Connect timeout (attempt %s)", self._connection_attempts)
             if self._connection_attempts % 3 == 0:
                 self.logger.warning(f"⏱️ Timeout after {self._connection_attempts} attempts")
@@ -231,6 +267,7 @@ class HABluetoothAdapter:
 
         except Exception as err:
             self._connection_attempts += 1
+            self._note_failed_connect()
             # Full detail every attempt at debug level for diagnosing connect failures.
             self.logger.debug(
                 "Connect failed (attempt %s): %s: %s",
@@ -241,6 +278,37 @@ class HABluetoothAdapter:
                     f"❌ Connection failed ({self._connection_attempts}x): {type(err).__name__}: {err}"
                 )
             return False
+
+    def _advertised_recently(self, address: str) -> bool:
+        """True if the fountain advertised within ADVERTISEMENT_MAX_AGE."""
+        info = bluetooth.async_last_service_info(
+            self.hass, address, connectable=True
+        ) or bluetooth.async_last_service_info(
+            self.hass, address.lower(), connectable=True
+        )
+        if info is None:
+            return False
+        return bluetooth.MONOTONIC_TIME() - info.time <= ADVERTISEMENT_MAX_AGE
+
+    def hold_off_remaining(self) -> float:
+        """Seconds until the next connection attempt may reach the radio."""
+        return max(0.0, self._hold_off_until - bluetooth.MONOTONIC_TIME())
+
+    def _note_failed_connect(self) -> None:
+        """Count a failed attempt; past HOLD_OFF_AFTER, wait before the next."""
+        self._failed_connects += 1
+        if self._failed_connects < HOLD_OFF_AFTER:
+            return
+        doublings = min(self._failed_connects - HOLD_OFF_AFTER, 10)
+        wait = min(HOLD_OFF_MAX, HOLD_OFF_START * 2**doublings)
+        self._hold_off_until = bluetooth.MONOTONIC_TIME() + wait
+        level = logging.INFO if self._failed_connects == HOLD_OFF_AFTER else logging.DEBUG
+        self.logger.log(
+            level,
+            "%s connection attempts to %s failed in a row; waiting %.0fs before "
+            "the next one, so other devices can use the Bluetooth adapter",
+            self._failed_connects, self.address, wait,
+        )
 
     async def _disconnect_client(self, address: str) -> bool:
         """Disconnect the tracked client, then stop tracking it.
@@ -590,6 +658,8 @@ class HABluetoothAdapter:
             delay = self._retry_delay()
             if notify_failed:
                 delay = max(delay, NOTIFY_FAILURE_DELAY)
+            # No point waking before the hold-off ends: that attempt is skipped.
+            delay = max(delay, self.hold_off_remaining())
             if self._connection_attempts % 10 == 0:
                 self.logger.debug(f"Next retry in {delay:.1f}s (attempt #{self._connection_attempts})")
             await asyncio.sleep(delay)
