@@ -22,6 +22,7 @@ from .conftest import (
     CTW3_CONFIG,
     CTW3_STATE,
     CTW3_STATUS,
+    W4X_247_CONFIG,
     frame,
     make_writable,
     registry_device_id,
@@ -322,6 +323,58 @@ async def test_config_write_resends_the_values_the_device_reported(hass, loaded_
     sent = Utils.parse_bytearray(producer.await_args.args[0])
     assert sent["cmd"] == 221
     assert list(sent["data"]) == [*reported[:13], 1]
+
+
+async def _w4x_without_child_lock(hass, loaded_entry):
+    """A connected W4X (firmware 2.47) that has answered CMD 211 without a child lock byte."""
+    coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
+    producer = make_writable(coordinator)
+    coordinator.device.config_received = False
+    await coordinator.event_handlers.handle_notification("s", frame(211, list(W4X_247_CONFIG)))
+    return coordinator, producer
+
+
+async def test_config_write_without_a_child_lock_byte_sends_none(hass, loaded_entry):
+    coordinator, producer = await _w4x_without_child_lock(hass, loaded_entry)
+    assert coordinator.config_writable
+
+    await hass.services.async_call(
+        DOMAIN,
+        "set_device_config",
+        {"device_id": registry_device_id(hass, loaded_entry), "smart_time_off": 11},
+        blocking=True,
+    )
+
+    expected = list(W4X_247_CONFIG)
+    expected[1] = 11
+    assert _sent_config(producer) == expected
+
+
+async def test_child_lock_write_is_refused_without_a_child_lock_byte(hass, loaded_entry):
+    coordinator, producer = await _w4x_without_child_lock(hass, loaded_entry)
+
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_update_config(is_locked=1)
+    producer.assert_not_awaited()
+
+
+async def test_child_lock_is_unavailable_without_a_child_lock_byte(hass, loaded_entry):
+    from homeassistant.helpers import entity_registry as er
+
+    coordinator, _ = await _w4x_without_child_lock(hass, loaded_entry)
+    coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+
+    registry = er.async_get(hass)
+    states = {
+        entity.unique_id.split("_", 1)[1]: hass.states.get(entity.entity_id)
+        for entity in er.async_entries_for_config_entry(registry, loaded_entry.entry_id)
+        if entity.domain in ("switch", "number")
+    }
+    assert states["child_lock"].state == "unavailable"
+    assert states["smart_work_minutes"].state == "3"
+    assert states["smart_sleep_minutes"].state == "10"
+    assert states["dnd_switch"].state == "off"
 
 
 async def test_bluetooth_discovery_of_another_device_is_rejected(hass, enable_bluetooth):

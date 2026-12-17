@@ -12,7 +12,7 @@ from custom_components.petkit_ble.PetkitW5BLEMQTT.event_handlers import EventHan
 from custom_components.petkit_ble.PetkitW5BLEMQTT.parsers import Parsers
 from custom_components.petkit_ble.PetkitW5BLEMQTT.utils import Utils
 
-from .conftest import ADDRESS, frame, w5_config_payload, w5_status_payload
+from .conftest import ADDRESS, W4X_247_CONFIG, frame, w5_config_payload, w5_status_payload
 
 W5 = {"alias": "W5", "device_type": 14, "name": "Petkit_W5"}
 CTW3 = {"alias": "W5", "device_type": 24, "name": "Petkit_CTW3"}
@@ -109,18 +109,33 @@ async def test_handler_ignores_malformed_notification(handlers, device):
     assert device.config_received is False
 
 
-async def test_config_is_writable_only_after_a_complete_cmd_211(handlers, device):
-    await handlers.handle_notification("s", frame(211, w5_config_payload(is_locked=None)))
-    assert device.config_received is False
-
+async def test_config_is_writable_only_after_a_cmd_211(handlers, device):
     await handlers.handle_notification("s", frame(211, w5_config_payload(is_locked=1)))
     assert device.config_received is True
+    assert device.child_lock_supported is True
     assert device.config["is_locked"] == 1
     assert device.config["smart_time_on"] == 30
 
-    # A later short answer must block writes again.
-    await handlers.handle_notification("s", frame(211, w5_config_payload(is_locked=None)))
+    # A frame too short to be a config leaves writes blocked.
+    device.config_received = False
+    await handlers.handle_notification("s", frame(211, bytes(12)))
     assert device.config_received is False
+
+
+async def test_config_without_the_child_lock_byte_is_writable_without_the_lock(
+    handlers, device
+):
+    # Older firmware (W4X 2.47) always answers 13 bytes, with no child lock byte.
+    await handlers.handle_notification("s", frame(211, list(W4X_247_CONFIG)))
+    assert device.config_received is True
+    assert device.child_lock_supported is False
+    assert device.config["smart_time_on"] == 3
+    assert device.config["smart_time_off"] == 10
+    assert device.config["is_locked"] is None
+
+    # Firmware that does send it is seen as such again.
+    await handlers.handle_notification("s", frame(211, w5_config_payload(is_locked=0)))
+    assert device.child_lock_supported is True
 
 
 async def test_short_state_frame_does_not_change_the_device(handlers, device):
