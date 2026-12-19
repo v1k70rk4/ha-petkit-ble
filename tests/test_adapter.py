@@ -1,6 +1,7 @@
 """Connection handling rules of the Home Assistant Bluetooth adapter."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +12,7 @@ from custom_components.petkit_ble.ha_bluetooth_adapter import (
     ADVERTISEMENT_MAX_AGE,
     HOLD_OFF_AFTER,
     HOLD_OFF_MAX,
+    HOLD_OFF_POLL,
     HOLD_OFF_START,
     HABluetoothAdapter,
 )
@@ -270,16 +272,20 @@ async def test_failed_connects_in_a_row_hold_off_the_next_attempts(adapter):
             assert await attempt() is False
         assert adapter.hold_off_remaining() == HOLD_OFF_MAX
 
-        # A connection ends the hold-off and starts counting from zero.
+        # A connection alone does not end the hold-off: notifications do.
         clock[0] += HOLD_OFF_MAX
         establish.side_effect = None
         establish.return_value = client
         assert await attempt() is True
+        assert adapter._failed_connects > 0
+        client.start_notify = AsyncMock()
+        assert await adapter.start_notifications(ADDRESS, "uuid") is True
     assert adapter.hold_off_remaining() == 0
     assert adapter._failed_connects == 0
 
 
-async def test_reconnect_loop_sleeps_through_the_hold_off(adapter):
+async def test_reconnect_loop_wakes_during_the_hold_off(adapter):
+    """It does not sleep through a long hold-off in one go."""
     sleeps: list[float] = []
 
     async def connect(address):
@@ -299,7 +305,7 @@ async def test_reconnect_loop_sleeps_through_the_hold_off(adapter):
     ):
         assert await adapter._reconnection_loop(ADDRESS) is True
 
-    assert sleeps == [120.0]
+    assert sleeps == [HOLD_OFF_POLL]
 
 
 def _scanner_device(address: str, heard_at: float) -> MagicMock:
@@ -339,7 +345,7 @@ async def test_a_fountain_heard_during_the_hold_off_is_tried_when_it_ends(adapte
 
     with (
         patch(f"{ADAPTER}.bluetooth.MONOTONIC_TIME", side_effect=lambda: clock[0]),
-        patch(f"{ADAPTER}.bluetooth.async_last_service_info", side_effect=lambda *a, **k: MagicMock(time=heard_at[0])),
+        patch(f"{ADAPTER}.bluetooth.async_last_service_info", side_effect=lambda *a, **k: None if heard_at[0] is None else MagicMock(time=heard_at[0])),
         patch(f"{ADAPTER}.bluetooth.async_ble_device_from_address", return_value=MagicMock()),
         patch(f"{ADAPTER}.establish_connection", establish),
     ):
@@ -356,7 +362,42 @@ async def test_a_fountain_heard_during_the_hold_off_is_tried_when_it_ends(adapte
         assert await adapter.connect_device(ADDRESS) is False
         assert establish.await_count == HOLD_OFF_AFTER + 3
 
+        # Heard during the hold-off and recorded by a wake, then forgotten by
+        # Home Assistant before the hold-off ends: still tried at its end.
+        clock[0] += 10
+        heard_at[0] = clock[0]
+        assert await adapter.connect_device(ADDRESS) is False  # a wake
+        assert establish.await_count == HOLD_OFF_AFTER + 3
+        heard_at[0] = None
+        clock[0] += adapter.hold_off_remaining()
+        assert await adapter.connect_device(ADDRESS) is False
+        assert establish.await_count == HOLD_OFF_AFTER + 4
+
         # Not heard at all since the last failure: no attempt.
         clock[0] += adapter.hold_off_remaining()
         assert await adapter.connect_device(ADDRESS) is False
-    assert establish.await_count == HOLD_OFF_AFTER + 3
+    assert establish.await_count == HOLD_OFF_AFTER + 4
+
+
+async def test_failed_notifications_count_toward_the_hold_off(adapter):
+    """A link that connects but cannot subscribe is a failed attempt."""
+
+    async def connect(address):
+        adapter.connected_devices[address] = MagicMock()
+        return True
+
+    async def sleep(delay):
+        if adapter.hold_off_remaining() > 0:
+            raise asyncio.CancelledError
+
+    with (
+        patch.object(adapter, "connect_device", side_effect=connect),
+        patch.object(adapter, "start_notifications", AsyncMock(return_value=False)),
+        patch.object(adapter, "_disconnect_client", AsyncMock(side_effect=lambda a: adapter.connected_devices.pop(a, None))),
+        patch(f"{ADAPTER}.asyncio.sleep", side_effect=sleep),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await adapter._reconnection_loop(ADDRESS)
+
+    assert adapter._failed_connects == HOLD_OFF_AFTER
+    assert adapter.hold_off_remaining() > 0

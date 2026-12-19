@@ -39,6 +39,10 @@ ADVERTISEMENT_MAX_AGE = 60.0  # seconds
 HOLD_OFF_AFTER = 5
 HOLD_OFF_START = 30.0
 HOLD_OFF_MAX = 300.0
+# During a hold-off the reconnect loop wakes at least this often. Each wake
+# records the fountain's latest advertisement and retries a failed disconnect,
+# so neither waits for the whole hold-off.
+HOLD_OFF_POLL = 30.0
 
 class ConnectionStatus(Enum):
     DISCONNECTED = "disconnected"
@@ -77,6 +81,9 @@ class HABluetoothAdapter:
         self._failed_connects = 0
         self._last_failed_at = 0.0
         self._hold_off_until = 0.0
+        # Monotonic time of the latest advertisement seen by any scanner; 0.0
+        # until one is seen.
+        self._last_heard = 0.0
         # Reconnects started from the write path. They are tracked so that an
         # unload can cancel them; an untracked one would keep reconnecting and
         # hold the fountain's only connection after the entry is gone.
@@ -255,8 +262,8 @@ class HABluetoothAdapter:
             self._connection_attempts = 0
             # A new outage starts counting from zero, resets included.
             self._last_reset_at = 0
-            self._failed_connects = 0
-            self._hold_off_until = 0.0
+            # The hold-off ends when notifications start: a link without them
+            # delivers nothing and counts as a failed attempt.
             return True
 
         except asyncio.TimeoutError:
@@ -306,18 +313,24 @@ class HABluetoothAdapter:
     def _advertised_recently(self, address: str) -> bool:
         """True if the fountain advertised recently enough to try connecting.
 
-        Recently is ADVERTISEMENT_MAX_AGE, or, once attempts are being held
-        off, since the last failed attempt: a fountain heard back during a
-        long hold-off is then tried when it ends, even if it went quiet again.
+        Before the hold-off starts, recently is ADVERTISEMENT_MAX_AGE. Once
+        attempts are held off, it is since the last failed attempt: a fountain
+        heard back during a long hold-off is tried when it ends, even if it
+        went quiet again, and one not heard since is not tried.
+
+        Home Assistant forgets a device that stops advertising, so the latest
+        reception is also kept here. The reconnect loop wakes at least every
+        HOLD_OFF_POLL seconds of a hold-off and calls this, which records an
+        advertisement before Home Assistant can forget it.
         """
         heard = self._last_advertisement_time(address)
-        if heard is None:
+        if heard is not None:
+            self._last_heard = max(self._last_heard, heard)
+        if not self._last_heard:
             return False
-        now = bluetooth.MONOTONIC_TIME()
-        window = ADVERTISEMENT_MAX_AGE
         if self._failed_connects >= HOLD_OFF_AFTER:
-            window = max(window, now - self._last_failed_at)
-        return now - heard <= window
+            return self._last_heard >= self._last_failed_at
+        return bluetooth.MONOTONIC_TIME() - self._last_heard <= ADVERTISEMENT_MAX_AGE
 
     def hold_off_remaining(self) -> float:
         """Seconds until the next connection attempt may reach the radio."""
@@ -484,6 +497,8 @@ class HABluetoothAdapter:
 
             try:
                 await client.start_notify(characteristic_uuid, self._on_notification)
+                self._failed_connects = 0
+                self._hold_off_until = 0.0
                 self.logger.info(f"Notifications started ({characteristic_uuid})")
                 return True
             except Exception as err:
@@ -683,13 +698,18 @@ class HABluetoothAdapter:
                 self.logger.warning("Reconnected but notifications failed; tearing down to retry")
                 await self._disconnect_client(address)
                 self._connection_attempts += 1
+                self._note_failed_connect()
                 notify_failed = True
 
             delay = self._retry_delay()
             if notify_failed:
                 delay = max(delay, NOTIFY_FAILURE_DELAY)
-            # No point waking before the hold-off ends: that attempt is skipped.
-            delay = max(delay, self.hold_off_remaining())
+            # An attempt before the hold-off ends is skipped, so wait for its
+            # end, but wake every HOLD_OFF_POLL seconds to record advertisements
+            # and retry a failed disconnect.
+            hold_off = self.hold_off_remaining()
+            if hold_off > delay:
+                delay = min(hold_off, max(delay, HOLD_OFF_POLL))
             if self._connection_attempts % 10 == 0:
                 self.logger.debug(f"Next retry in {delay:.1f}s (attempt #{self._connection_attempts})")
             await asyncio.sleep(delay)
