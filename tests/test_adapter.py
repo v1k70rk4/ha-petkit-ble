@@ -409,3 +409,32 @@ async def test_failed_notifications_count_toward_the_hold_off(adapter):
     assert adapter._failed_connects == HOLD_OFF_AFTER
     assert adapter.connection_attempts == HOLD_OFF_AFTER
     assert adapter.hold_off_remaining() > 0
+
+async def test_the_kept_handle_is_used_only_after_a_hold_off(adapter):
+    """Outside a hold-off, a fountain Home Assistant has no handle for is not tried."""
+    adapter._last_ble_device = MagicMock()
+    with (
+        patch(f"{ADAPTER}.bluetooth.async_ble_device_from_address", return_value=None),
+        patch(f"{ADAPTER}.establish_connection", AsyncMock()) as establish,
+    ):
+        assert await adapter.connect_device(ADDRESS) is False
+    establish.assert_not_awaited()
+
+
+async def test_a_ble_reset_drops_the_kept_handle(adapter):
+    adapter._ble_device = adapter._last_ble_device = MagicMock()
+    with patch.object(adapter, "scan", AsyncMock(return_value={})):
+        await adapter._reset_ble_stack(ADDRESS)
+    assert adapter._ble_device is None
+    assert adapter._last_ble_device is None
+
+
+async def test_a_hanging_unsubscribe_does_not_block_the_disconnect(adapter):
+    async def hang(*args):
+        await asyncio.Event().wait()
+
+    client = MagicMock()
+    client.stop_notify = AsyncMock(side_effect=hang)
+    adapter.connected_devices[ADDRESS] = client
+    with patch(f"{ADAPTER}.STOP_NOTIFY_TIMEOUT", 0.01):
+        assert await adapter.stop_notifications(ADDRESS, "uuid") is False

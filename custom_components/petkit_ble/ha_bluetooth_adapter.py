@@ -44,6 +44,8 @@ HOLD_OFF_MAX = 300.0
 # so neither waits for the whole hold-off. It is the longest ordinary retry
 # delay, so a failed disconnect is retried as often as without a hold-off.
 HOLD_OFF_POLL = 15.0
+# Longest wait for unsubscribing before a link is disconnected anyway.
+STOP_NOTIFY_TIMEOUT = 5.0
 
 class ConnectionStatus(Enum):
     DISCONNECTED = "disconnected"
@@ -191,11 +193,12 @@ class HABluetoothAdapter:
             eligible = self._advertised_recently(address)
             if self._ble_device:
                 self._last_ble_device = self._ble_device
-            elif eligible:
+            elif eligible and self._failed_connects >= HOLD_OFF_AFTER:
                 # Home Assistant forgets a fountain soon after it stops
-                # advertising, device handle and all. One heard since the last
-                # failed attempt is still tried, with the handle kept from
-                # then; a fresh one from Home Assistant is used when it has one.
+                # advertising, device handle and all. One heard during a
+                # hold-off is still tried when it ends, with the handle kept
+                # from then; a fresh one from Home Assistant is used when it
+                # has one. Outside a hold-off, no handle means no attempt.
                 self._ble_device = self._last_ble_device
             if not self._ble_device:
                 self._connection_attempts += 1
@@ -560,8 +563,15 @@ class HABluetoothAdapter:
         if not client:
             return False
         try:
-            await client.stop_notify(characteristic_uuid)
+            # Bounded: the caller disconnects next, and a link that hangs here
+            # would otherwise never be disconnected.
+            await asyncio.wait_for(
+                client.stop_notify(characteristic_uuid), STOP_NOTIFY_TIMEOUT
+            )
             return True
+        except TimeoutError:
+            self.logger.debug("Stopping notifications timed out")
+            return False
         except Exception as err:
             self.logger.error(f"Error stopping notifications: {err}")
             return False
@@ -748,8 +758,10 @@ class HABluetoothAdapter:
             # Force disconnect stale client
             await self._disconnect_client(address)
 
-            # Discard cached BLE device reference so HA rediscovers it fresh
+            # Discard cached BLE device references, the kept one included,
+            # so the next attempt uses a handle HA gives after the reset.
             self._ble_device = None
+            self._last_ble_device = None
 
             # Re-scan to get a fresh BLE device handle from HA's bluetooth stack
             self.logger.info("🔍 Re-scanning for device...")
