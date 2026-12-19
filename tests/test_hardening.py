@@ -15,6 +15,7 @@ import pytest
 import voluptuous as vol
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.petkit_ble.const import (
     CONF_MODEL_NAME,
@@ -378,6 +379,31 @@ async def test_unreachable_fountain_does_not_flood_the_log(hass, loaded_entry, c
     assert coordinator.ble_manager.connect_device.await_count >= 3
     assert [r.levelno for r in loud] == [logging.WARNING]
     assert "attempt 1 failed" in loud[0].getMessage()
+
+
+async def test_initialization_fails_on_a_link_without_notifications(hass, loaded_entry):
+    """The setup path counts the failed subscription and drops the link."""
+    coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
+    adapter = coordinator.ble_manager
+    client = MagicMock(is_connected=True)
+    client.start_notify = AsyncMock(side_effect=OSError("cannot subscribe"))
+    client.stop_notify = AsyncMock()
+    client.disconnect = AsyncMock()
+
+    async def connect(address):
+        adapter.connected_devices[address] = client
+        return True
+
+    with (
+        patch.object(adapter, "scan", AsyncMock(return_value={})),
+        patch.object(adapter, "connect_device", AsyncMock(side_effect=connect)),
+        pytest.raises(UpdateFailed, match="notifications"),
+    ):
+        await coordinator._initialize_device()
+
+    assert adapter._failed_connects == 1
+    assert ADDRESS not in adapter.connected_devices
+    client.disconnect.assert_awaited()
 
 
 async def test_polling_commands_are_logged_at_debug_only(caplog):

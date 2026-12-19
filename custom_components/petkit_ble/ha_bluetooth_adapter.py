@@ -28,6 +28,25 @@ RESET_EVERY = 50
 # failing (or has just restarted) adds load where it can least take it.
 NOTIFY_FAILURE_DELAY = 10.0
 
+# Only connect to a fountain that has advertised this recently. One out of
+# range, or in range only now and again (a neighbour's), fails every attempt,
+# and each failed attempt holds the host's Bluetooth adapter for up to a
+# minute: other devices on that adapter cannot connect meanwhile.
+ADVERTISEMENT_MAX_AGE = 60.0  # seconds
+# After this many failed connection attempts in a row, wait before the next
+# one: HOLD_OFF_START seconds at first, doubling up to HOLD_OFF_MAX. A
+# successful connection ends the wait.
+HOLD_OFF_AFTER = 5
+HOLD_OFF_START = 30.0
+HOLD_OFF_MAX = 300.0
+# During a hold-off the reconnect loop wakes at least this often. Each wake
+# records the fountain's latest advertisement and retries a failed disconnect,
+# so neither waits for the whole hold-off. It is the longest ordinary retry
+# delay, so a failed disconnect is retried as often as without a hold-off.
+HOLD_OFF_POLL = 15.0
+# Longest wait for unsubscribing before a link is disconnected anyway.
+STOP_NOTIFY_TIMEOUT = 5.0
+
 class ConnectionStatus(Enum):
     DISCONNECTED = "disconnected"
     CONNECTING = "connecting"
@@ -59,6 +78,17 @@ class HABluetoothAdapter:
         # The attempt count at the last BLE reset, so each multiple of
         # RESET_EVERY resets once.
         self._last_reset_at = 0
+        # Connection attempts that reached the radio and failed, in a row, the
+        # monotonic time of the last one, and the time before which no further
+        # attempt is made.
+        self._failed_connects = 0
+        self._last_failed_at = 0.0
+        self._hold_off_until = 0.0
+        # Monotonic time of the latest advertisement seen by any scanner; 0.0
+        # until one is seen. With it, the last device handle Home Assistant
+        # gave for the fountain, for when it has forgotten the fountain.
+        self._last_heard = 0.0
+        self._last_ble_device = None
         # Reconnects started from the write path. They are tracked so that an
         # unload can cancel them; an untracked one would keep reconnecting and
         # hold the fountain's only connection after the entry is gone.
@@ -158,10 +188,39 @@ class HABluetoothAdapter:
                 self._ble_device = bluetooth.async_ble_device_from_address(
                     self.hass, address.lower(), connectable=True
                 )
+            # Asked before the lookup result is used: it also records the
+            # fountain's latest advertisement.
+            eligible = self._advertised_recently(address)
+            if self._ble_device:
+                self._last_ble_device = self._ble_device
+            elif eligible and self._failed_connects >= HOLD_OFF_AFTER:
+                # Home Assistant forgets a fountain soon after it stops
+                # advertising, device handle and all. One heard during a
+                # hold-off is still tried when it ends, with the handle kept
+                # from then; a fresh one from Home Assistant is used when it
+                # has one. Outside a hold-off, no handle means no attempt.
+                self._ble_device = self._last_ble_device
             if not self._ble_device:
                 self._connection_attempts += 1
                 if self._connection_attempts % 5 == 0:
                     self.logger.warning(f"Device not found after {self._connection_attempts} attempts")
+                return False
+
+            # Neither check uses the radio, so a fountain that cannot be
+            # reached leaves the adapter to the other devices.
+            if not eligible:
+                self._connection_attempts += 1
+                self.logger.debug(
+                    "%s has not advertised in the last %ss; not connecting",
+                    address, int(ADVERTISEMENT_MAX_AGE),
+                )
+                return False
+            if self.hold_off_remaining() > 0:
+                self._connection_attempts += 1
+                self.logger.debug(
+                    "Waiting %.0fs before the next connection attempt",
+                    self.hold_off_remaining(),
+                )
                 return False
 
             def _on_disconnect(disconnected_client) -> None:
@@ -220,10 +279,13 @@ class HABluetoothAdapter:
             self._connection_attempts = 0
             # A new outage starts counting from zero, resets included.
             self._last_reset_at = 0
+            # The hold-off ends when notifications start: a link without them
+            # delivers nothing and counts as a failed attempt.
             return True
 
         except asyncio.TimeoutError:
             self._connection_attempts += 1
+            self._note_failed_connect()
             self.logger.debug("Connect timeout (attempt %s)", self._connection_attempts)
             if self._connection_attempts % 3 == 0:
                 self.logger.warning(f"⏱️ Timeout after {self._connection_attempts} attempts")
@@ -231,6 +293,7 @@ class HABluetoothAdapter:
 
         except Exception as err:
             self._connection_attempts += 1
+            self._note_failed_connect()
             # Full detail every attempt at debug level for diagnosing connect failures.
             self.logger.debug(
                 "Connect failed (attempt %s): %s: %s",
@@ -241,6 +304,71 @@ class HABluetoothAdapter:
                     f"❌ Connection failed ({self._connection_attempts}x): {type(err).__name__}: {err}"
                 )
             return False
+
+    def _last_advertisement_time(self, address: str) -> float | None:
+        """Monotonic time the fountain was last heard by any connectable scanner.
+
+        The last service info alone is not enough: Home Assistant keeps the
+        advertisement of its preferred scanner, which can be older than a
+        weaker one another scanner (a proxy) has just received.
+        """
+        times: list[float] = []
+        for addr in {address, address.upper(), address.lower()}:
+            info = bluetooth.async_last_service_info(self.hass, addr, connectable=True)
+            if info is not None:
+                times.append(info.time)
+            for scanner_device in bluetooth.async_scanner_devices_by_address(
+                self.hass, addr, connectable=True
+            ):
+                heard = scanner_device.scanner.discovered_device_timestamps.get(
+                    scanner_device.ble_device.address
+                )
+                if heard is not None:
+                    times.append(heard)
+        return max(times, default=None)
+
+    def _advertised_recently(self, address: str) -> bool:
+        """True if the fountain advertised recently enough to try connecting.
+
+        Before the hold-off starts, recently is ADVERTISEMENT_MAX_AGE. Once
+        attempts are held off, it is since the last failed attempt: a fountain
+        heard back during a long hold-off is tried when it ends, even if it
+        went quiet again, and one not heard since is not tried.
+
+        Home Assistant forgets a device that stops advertising, so the latest
+        reception is also kept here. The reconnect loop wakes at least every
+        HOLD_OFF_POLL seconds of a hold-off and calls this, which records an
+        advertisement before Home Assistant can forget it.
+        """
+        heard = self._last_advertisement_time(address)
+        if heard is not None:
+            self._last_heard = max(self._last_heard, heard)
+        if not self._last_heard:
+            return False
+        if self._failed_connects >= HOLD_OFF_AFTER:
+            return self._last_heard >= self._last_failed_at
+        return bluetooth.MONOTONIC_TIME() - self._last_heard <= ADVERTISEMENT_MAX_AGE
+
+    def hold_off_remaining(self) -> float:
+        """Seconds until the next connection attempt may reach the radio."""
+        return max(0.0, self._hold_off_until - bluetooth.MONOTONIC_TIME())
+
+    def _note_failed_connect(self) -> None:
+        """Count a failed attempt; past HOLD_OFF_AFTER, wait before the next."""
+        self._failed_connects += 1
+        self._last_failed_at = bluetooth.MONOTONIC_TIME()
+        if self._failed_connects < HOLD_OFF_AFTER:
+            return
+        doublings = min(self._failed_connects - HOLD_OFF_AFTER, 10)
+        wait = min(HOLD_OFF_MAX, HOLD_OFF_START * 2**doublings)
+        self._hold_off_until = self._last_failed_at + wait
+        level = logging.INFO if self._failed_connects == HOLD_OFF_AFTER else logging.DEBUG
+        self.logger.log(
+            level,
+            "%s connection attempts to %s failed in a row; waiting %.0fs before "
+            "the next one, so other devices can use the Bluetooth adapter",
+            self._failed_connects, self.address, wait,
+        )
 
     async def _disconnect_client(self, address: str) -> bool:
         """Disconnect the tracked client, then stop tracking it.
@@ -367,6 +495,21 @@ class HABluetoothAdapter:
     # ── Notifications ──────────────────────────────────────────────
 
     async def start_notifications(self, address: str, characteristic_uuid: str) -> bool:
+        """Start GATT notifications on the fountain's link.
+
+        A link without them delivers nothing, so the outcome settles the
+        connection attempt, on every path that connects (the reconnect loop
+        and the coordinator's initialization): success ends the hold-off, and
+        failure counts as a failed attempt toward it.
+        """
+        if await self._subscribe(address, characteristic_uuid):
+            self._failed_connects = 0
+            self._hold_off_until = 0.0
+            return True
+        self._note_failed_connect()
+        return False
+
+    async def _subscribe(self, address: str, characteristic_uuid: str) -> bool:
         """Start GATT notifications, retrying while BlueZ resolves the GATT tree.
 
         Right after a reconnect the device's characteristics may not be resolved
@@ -420,8 +563,15 @@ class HABluetoothAdapter:
         if not client:
             return False
         try:
-            await client.stop_notify(characteristic_uuid)
+            # Bounded: the caller disconnects next, and a link that hangs here
+            # would otherwise never be disconnected.
+            await asyncio.wait_for(
+                client.stop_notify(characteristic_uuid), STOP_NOTIFY_TIMEOUT
+            )
             return True
+        except TimeoutError:
+            self.logger.debug("Stopping notifications timed out")
+            return False
         except Exception as err:
             self.logger.error(f"Error stopping notifications: {err}")
             return False
@@ -590,6 +740,12 @@ class HABluetoothAdapter:
             delay = self._retry_delay()
             if notify_failed:
                 delay = max(delay, NOTIFY_FAILURE_DELAY)
+            # An attempt before the hold-off ends is skipped, so wait for its
+            # end, but wake every HOLD_OFF_POLL seconds to record advertisements
+            # and retry a failed disconnect.
+            hold_off = self.hold_off_remaining()
+            if hold_off > delay:
+                delay = min(hold_off, max(delay, HOLD_OFF_POLL))
             if self._connection_attempts % 10 == 0:
                 self.logger.debug(f"Next retry in {delay:.1f}s (attempt #{self._connection_attempts})")
             await asyncio.sleep(delay)
@@ -602,8 +758,10 @@ class HABluetoothAdapter:
             # Force disconnect stale client
             await self._disconnect_client(address)
 
-            # Discard cached BLE device reference so HA rediscovers it fresh
+            # Discard cached BLE device references, the kept one included,
+            # so the next attempt uses a handle HA gives after the reset.
             self._ble_device = None
+            self._last_ble_device = None
 
             # Re-scan to get a fresh BLE device handle from HA's bluetooth stack
             self.logger.info("🔍 Re-scanning for device...")

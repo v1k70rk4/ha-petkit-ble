@@ -78,6 +78,32 @@ def make_writable(coordinator) -> AsyncMock:
     return coordinator.ble_manager.message_producer
 
 
+def advertisement(age: float = 0.0) -> MagicMock:
+    """Service info of an advertisement received ``age`` seconds ago."""
+    from homeassistant.components import bluetooth
+
+    return MagicMock(time=bluetooth.MONOTONIC_TIME() - age)
+
+
+@pytest.fixture(autouse=True)
+def fountain_advertising():
+    """The fountain has just advertised, so connection attempts go ahead.
+
+    The preferred scanner's service info says so; no other scanner reports it.
+    """
+    with (
+        patch(
+            "custom_components.petkit_ble.ha_bluetooth_adapter.bluetooth.async_last_service_info",
+            side_effect=lambda *args, **kwargs: advertisement(),
+        ) as last_service_info,
+        patch(
+            "custom_components.petkit_ble.ha_bluetooth_adapter.bluetooth.async_scanner_devices_by_address",
+            return_value=[],
+        ),
+    ):
+        yield last_service_info
+
+
 @pytest.fixture
 def entry(hass) -> MockConfigEntry:
     """A config entry for one fountain, not yet set up."""
