@@ -5,6 +5,7 @@ import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.components import bluetooth
 
 from custom_components.petkit_ble.ha_bluetooth_adapter import (
     ADVERTISEMENT_MAX_AGE,
@@ -299,3 +300,63 @@ async def test_reconnect_loop_sleeps_through_the_hold_off(adapter):
         assert await adapter._reconnection_loop(ADDRESS) is True
 
     assert sleeps == [120.0]
+
+
+def _scanner_device(address: str, heard_at: float) -> MagicMock:
+    """A scanner that last heard ``address`` at monotonic time ``heard_at``."""
+    scanner_device = MagicMock()
+    scanner_device.ble_device.address = address
+    scanner_device.scanner.discovered_device_timestamps = {address: heard_at}
+    return scanner_device
+
+
+async def test_a_fresh_advertisement_from_any_scanner_counts(adapter, fountain_advertising):
+    """The preferred scanner's stale advertisement must not hide a fresh one.
+
+    Home Assistant keeps the stronger, older advertisement of scanner A while
+    scanner B (a proxy) hears the fountain now at a weaker signal.
+    """
+    now = bluetooth.MONOTONIC_TIME()
+    fountain_advertising.side_effect = lambda *a, **k: advertisement(age=ADVERTISEMENT_MAX_AGE + 1)
+    scanners = [
+        _scanner_device(ADDRESS, now - ADVERTISEMENT_MAX_AGE - 1),
+        _scanner_device(ADDRESS, now),
+    ]
+    with (
+        patch(f"{ADAPTER}.bluetooth.async_scanner_devices_by_address", return_value=scanners),
+        patch(f"{ADAPTER}.bluetooth.async_ble_device_from_address", return_value=MagicMock()),
+        patch(f"{ADAPTER}.establish_connection", AsyncMock(return_value=MagicMock())) as establish,
+    ):
+        assert await adapter.connect_device(ADDRESS) is True
+    establish.assert_awaited_once()
+
+
+async def test_a_fountain_heard_during_the_hold_off_is_tried_when_it_ends(adapter):
+    """An advertisement older than a minute still counts if it came after the last failure."""
+    clock = [1000.0]
+    heard_at = [clock[0]]
+    establish = AsyncMock(side_effect=OSError("out of slots"))
+
+    with (
+        patch(f"{ADAPTER}.bluetooth.MONOTONIC_TIME", side_effect=lambda: clock[0]),
+        patch(f"{ADAPTER}.bluetooth.async_last_service_info", side_effect=lambda *a, **k: MagicMock(time=heard_at[0])),
+        patch(f"{ADAPTER}.bluetooth.async_ble_device_from_address", return_value=MagicMock()),
+        patch(f"{ADAPTER}.establish_connection", establish),
+    ):
+        for _ in range(HOLD_OFF_AFTER + 2):
+            clock[0] += adapter.hold_off_remaining()
+            heard_at[0] = clock[0]
+            assert await adapter.connect_device(ADDRESS) is False
+        wait = adapter.hold_off_remaining()
+        assert wait == 4 * HOLD_OFF_START > ADVERTISEMENT_MAX_AGE
+
+        # Heard once, early in the hold-off, then quiet until it ends.
+        heard_at[0] = clock[0] + 1
+        clock[0] += wait
+        assert await adapter.connect_device(ADDRESS) is False
+        assert establish.await_count == HOLD_OFF_AFTER + 3
+
+        # Not heard at all since the last failure: no attempt.
+        clock[0] += adapter.hold_off_remaining()
+        assert await adapter.connect_device(ADDRESS) is False
+    assert establish.await_count == HOLD_OFF_AFTER + 3

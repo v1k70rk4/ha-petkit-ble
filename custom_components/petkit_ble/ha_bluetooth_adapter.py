@@ -71,9 +71,11 @@ class HABluetoothAdapter:
         # The attempt count at the last BLE reset, so each multiple of
         # RESET_EVERY resets once.
         self._last_reset_at = 0
-        # Connection attempts that reached the radio and failed, in a row, and
-        # the monotonic time before which no further attempt is made.
+        # Connection attempts that reached the radio and failed, in a row, the
+        # monotonic time of the last one, and the time before which no further
+        # attempt is made.
         self._failed_connects = 0
+        self._last_failed_at = 0.0
         self._hold_off_until = 0.0
         # Reconnects started from the write path. They are tracked so that an
         # unload can cancel them; an untracked one would keep reconnecting and
@@ -279,16 +281,43 @@ class HABluetoothAdapter:
                 )
             return False
 
+    def _last_advertisement_time(self, address: str) -> float | None:
+        """Monotonic time the fountain was last heard by any connectable scanner.
+
+        The last service info alone is not enough: Home Assistant keeps the
+        advertisement of its preferred scanner, which can be older than a
+        weaker one another scanner (a proxy) has just received.
+        """
+        times: list[float] = []
+        for addr in {address, address.upper(), address.lower()}:
+            info = bluetooth.async_last_service_info(self.hass, addr, connectable=True)
+            if info is not None:
+                times.append(info.time)
+            for scanner_device in bluetooth.async_scanner_devices_by_address(
+                self.hass, addr, connectable=True
+            ):
+                heard = scanner_device.scanner.discovered_device_timestamps.get(
+                    scanner_device.ble_device.address
+                )
+                if heard is not None:
+                    times.append(heard)
+        return max(times, default=None)
+
     def _advertised_recently(self, address: str) -> bool:
-        """True if the fountain advertised within ADVERTISEMENT_MAX_AGE."""
-        info = bluetooth.async_last_service_info(
-            self.hass, address, connectable=True
-        ) or bluetooth.async_last_service_info(
-            self.hass, address.lower(), connectable=True
-        )
-        if info is None:
+        """True if the fountain advertised recently enough to try connecting.
+
+        Recently is ADVERTISEMENT_MAX_AGE, or, once attempts are being held
+        off, since the last failed attempt: a fountain heard back during a
+        long hold-off is then tried when it ends, even if it went quiet again.
+        """
+        heard = self._last_advertisement_time(address)
+        if heard is None:
             return False
-        return bluetooth.MONOTONIC_TIME() - info.time <= ADVERTISEMENT_MAX_AGE
+        now = bluetooth.MONOTONIC_TIME()
+        window = ADVERTISEMENT_MAX_AGE
+        if self._failed_connects >= HOLD_OFF_AFTER:
+            window = max(window, now - self._last_failed_at)
+        return now - heard <= window
 
     def hold_off_remaining(self) -> float:
         """Seconds until the next connection attempt may reach the radio."""
@@ -297,11 +326,12 @@ class HABluetoothAdapter:
     def _note_failed_connect(self) -> None:
         """Count a failed attempt; past HOLD_OFF_AFTER, wait before the next."""
         self._failed_connects += 1
+        self._last_failed_at = bluetooth.MONOTONIC_TIME()
         if self._failed_connects < HOLD_OFF_AFTER:
             return
         doublings = min(self._failed_connects - HOLD_OFF_AFTER, 10)
         wait = min(HOLD_OFF_MAX, HOLD_OFF_START * 2**doublings)
-        self._hold_off_until = bluetooth.MONOTONIC_TIME() + wait
+        self._hold_off_until = self._last_failed_at + wait
         level = logging.INFO if self._failed_connects == HOLD_OFF_AFTER else logging.DEBUG
         self.logger.log(
             level,

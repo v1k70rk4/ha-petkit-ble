@@ -87,11 +87,20 @@ def advertisement(age: float = 0.0) -> MagicMock:
 
 @pytest.fixture(autouse=True)
 def fountain_advertising():
-    """The fountain has just advertised, so connection attempts go ahead."""
-    with patch(
-        "custom_components.petkit_ble.ha_bluetooth_adapter.bluetooth.async_last_service_info",
-        side_effect=lambda *args, **kwargs: advertisement(),
-    ) as last_service_info:
+    """The fountain has just advertised, so connection attempts go ahead.
+
+    The preferred scanner's service info says so; no other scanner reports it.
+    """
+    with (
+        patch(
+            "custom_components.petkit_ble.ha_bluetooth_adapter.bluetooth.async_last_service_info",
+            side_effect=lambda *args, **kwargs: advertisement(),
+        ) as last_service_info,
+        patch(
+            "custom_components.petkit_ble.ha_bluetooth_adapter.bluetooth.async_scanner_devices_by_address",
+            return_value=[],
+        ),
+    ):
         yield last_service_info
 
 
