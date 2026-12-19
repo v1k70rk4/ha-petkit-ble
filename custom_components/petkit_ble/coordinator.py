@@ -252,8 +252,12 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
                 self.ble_manager.message_consumer(self.address, Constants.WRITE_UUID)
             )
 
-            # Start notifications
-            await self.ble_manager.start_notifications(self.address, Constants.READ_UUID)
+            # Start notifications. Without them the link delivers nothing; the
+            # failure tears it down (below) and counts toward the hold-off.
+            if not await self.ble_manager.start_notifications(
+                self.address, Constants.READ_UUID
+            ):
+                raise UpdateFailed(f"Could not start notifications on {self.address}")
             await asyncio.sleep(0.2)
 
             # Wait for client readiness

@@ -41,8 +41,9 @@ HOLD_OFF_START = 30.0
 HOLD_OFF_MAX = 300.0
 # During a hold-off the reconnect loop wakes at least this often. Each wake
 # records the fountain's latest advertisement and retries a failed disconnect,
-# so neither waits for the whole hold-off.
-HOLD_OFF_POLL = 30.0
+# so neither waits for the whole hold-off. It is the longest ordinary retry
+# delay, so a failed disconnect is retried as often as without a hold-off.
+HOLD_OFF_POLL = 15.0
 
 class ConnectionStatus(Enum):
     DISCONNECTED = "disconnected"
@@ -82,8 +83,10 @@ class HABluetoothAdapter:
         self._last_failed_at = 0.0
         self._hold_off_until = 0.0
         # Monotonic time of the latest advertisement seen by any scanner; 0.0
-        # until one is seen.
+        # until one is seen. With it, the last device handle Home Assistant
+        # gave for the fountain, for when it has forgotten the fountain.
         self._last_heard = 0.0
+        self._last_ble_device = None
         # Reconnects started from the write path. They are tracked so that an
         # unload can cancel them; an untracked one would keep reconnecting and
         # hold the fountain's only connection after the entry is gone.
@@ -183,6 +186,17 @@ class HABluetoothAdapter:
                 self._ble_device = bluetooth.async_ble_device_from_address(
                     self.hass, address.lower(), connectable=True
                 )
+            # Asked before the lookup result is used: it also records the
+            # fountain's latest advertisement.
+            eligible = self._advertised_recently(address)
+            if self._ble_device:
+                self._last_ble_device = self._ble_device
+            elif eligible:
+                # Home Assistant forgets a fountain soon after it stops
+                # advertising, device handle and all. One heard since the last
+                # failed attempt is still tried, with the handle kept from
+                # then; a fresh one from Home Assistant is used when it has one.
+                self._ble_device = self._last_ble_device
             if not self._ble_device:
                 self._connection_attempts += 1
                 if self._connection_attempts % 5 == 0:
@@ -191,7 +205,7 @@ class HABluetoothAdapter:
 
             # Neither check uses the radio, so a fountain that cannot be
             # reached leaves the adapter to the other devices.
-            if not self._advertised_recently(address):
+            if not eligible:
                 self._connection_attempts += 1
                 self.logger.debug(
                     "%s has not advertised in the last %ss; not connecting",
@@ -478,6 +492,21 @@ class HABluetoothAdapter:
     # ── Notifications ──────────────────────────────────────────────
 
     async def start_notifications(self, address: str, characteristic_uuid: str) -> bool:
+        """Start GATT notifications on the fountain's link.
+
+        A link without them delivers nothing, so the outcome settles the
+        connection attempt, on every path that connects (the reconnect loop
+        and the coordinator's initialization): success ends the hold-off, and
+        failure counts as a failed attempt toward it.
+        """
+        if await self._subscribe(address, characteristic_uuid):
+            self._failed_connects = 0
+            self._hold_off_until = 0.0
+            return True
+        self._note_failed_connect()
+        return False
+
+    async def _subscribe(self, address: str, characteristic_uuid: str) -> bool:
         """Start GATT notifications, retrying while BlueZ resolves the GATT tree.
 
         Right after a reconnect the device's characteristics may not be resolved
@@ -497,8 +526,6 @@ class HABluetoothAdapter:
 
             try:
                 await client.start_notify(characteristic_uuid, self._on_notification)
-                self._failed_connects = 0
-                self._hold_off_until = 0.0
                 self.logger.info(f"Notifications started ({characteristic_uuid})")
                 return True
             except Exception as err:
@@ -698,7 +725,6 @@ class HABluetoothAdapter:
                 self.logger.warning("Reconnected but notifications failed; tearing down to retry")
                 await self._disconnect_client(address)
                 self._connection_attempts += 1
-                self._note_failed_connect()
                 notify_failed = True
 
             delay = self._retry_delay()

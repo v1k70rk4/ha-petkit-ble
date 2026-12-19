@@ -341,12 +341,17 @@ async def test_a_fountain_heard_during_the_hold_off_is_tried_when_it_ends(adapte
     """An advertisement older than a minute still counts if it came after the last failure."""
     clock = [1000.0]
     heard_at = [clock[0]]
+    handle = MagicMock()
     establish = AsyncMock(side_effect=OSError("out of slots"))
+
+    def lookup(*args, **kwargs):
+        # Home Assistant forgets the device handle with the advertisement.
+        return None if heard_at[0] is None else handle
 
     with (
         patch(f"{ADAPTER}.bluetooth.MONOTONIC_TIME", side_effect=lambda: clock[0]),
         patch(f"{ADAPTER}.bluetooth.async_last_service_info", side_effect=lambda *a, **k: None if heard_at[0] is None else MagicMock(time=heard_at[0])),
-        patch(f"{ADAPTER}.bluetooth.async_ble_device_from_address", return_value=MagicMock()),
+        patch(f"{ADAPTER}.bluetooth.async_ble_device_from_address", side_effect=lookup),
         patch(f"{ADAPTER}.establish_connection", establish),
     ):
         for _ in range(HOLD_OFF_AFTER + 2):
@@ -372,6 +377,7 @@ async def test_a_fountain_heard_during_the_hold_off_is_tried_when_it_ends(adapte
         clock[0] += adapter.hold_off_remaining()
         assert await adapter.connect_device(ADDRESS) is False
         assert establish.await_count == HOLD_OFF_AFTER + 4
+        assert establish.await_args.args[1] is handle  # the handle kept
 
         # Not heard at all since the last failure: no attempt.
         clock[0] += adapter.hold_off_remaining()
@@ -380,10 +386,12 @@ async def test_a_fountain_heard_during_the_hold_off_is_tried_when_it_ends(adapte
 
 
 async def test_failed_notifications_count_toward_the_hold_off(adapter):
-    """A link that connects but cannot subscribe is a failed attempt."""
+    """A link that connects but cannot subscribe is a failed attempt, counted once."""
 
     async def connect(address):
-        adapter.connected_devices[address] = MagicMock()
+        client = MagicMock(is_connected=True)
+        client.start_notify = AsyncMock(side_effect=OSError("cannot subscribe"))
+        adapter.connected_devices[address] = client
         return True
 
     async def sleep(delay):
@@ -392,7 +400,6 @@ async def test_failed_notifications_count_toward_the_hold_off(adapter):
 
     with (
         patch.object(adapter, "connect_device", side_effect=connect),
-        patch.object(adapter, "start_notifications", AsyncMock(return_value=False)),
         patch.object(adapter, "_disconnect_client", AsyncMock(side_effect=lambda a: adapter.connected_devices.pop(a, None))),
         patch(f"{ADAPTER}.asyncio.sleep", side_effect=sleep),
         pytest.raises(asyncio.CancelledError),
@@ -400,4 +407,5 @@ async def test_failed_notifications_count_toward_the_hold_off(adapter):
         await adapter._reconnection_loop(ADDRESS)
 
     assert adapter._failed_connects == HOLD_OFF_AFTER
+    assert adapter.connection_attempts == HOLD_OFF_AFTER
     assert adapter.hold_off_remaining() > 0
