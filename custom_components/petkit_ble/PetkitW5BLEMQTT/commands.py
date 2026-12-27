@@ -19,12 +19,16 @@ class Commands:
         connectiondata = connection.details
         self.device.status = {"rssi": connectiondata['props']['RSSI']}
         
-        discovered_bytes = Utils.bytes_to_unsigned_integers(Utils.combine_byte_arrays(connectiondata['props']['ServiceData']))
+        service_data = connectiondata['props']['ServiceData']
         # Advertisement data is untrusted: a short one must not fail every
         # initialization attempt.
-        device_integer_identifier = discovered_bytes[5] if len(discovered_bytes) > 5 else None
+        device_integer_identifier = Utils.model_byte(service_data)
 
-        self.logger.debug(f"Received ServiceData {discovered_bytes}")
+        self.logger.debug(
+            "Received ServiceData %s, model byte %s",
+            [Utils.bytes_to_unsigned_integers(value) for value in service_data.values()],
+            device_integer_identifier,
+        )
 
         if device_integer_identifier is None and self.device.device_type:
             # A model identified on an earlier connection stands: incomplete

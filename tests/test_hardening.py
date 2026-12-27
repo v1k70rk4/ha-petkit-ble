@@ -653,6 +653,62 @@ def test_service_data_selects_the_model(model_byte, name, device_type):
     assert device.device_type == device_type
 
 
+# Issue #37: a CTW3 whose fourth address byte is 0xD9, the CTW2 model byte. Its
+# advertisement carries the model block, its scan response a short second one.
+CTW3_ADVERTISEMENT = bytes.fromhex("00d9000000df")
+CTW3_SCAN_RESPONSE = bytes(4)
+
+
+@pytest.mark.parametrize(
+    "service_data",
+    [
+        {"0000d900-0000-1000-8000-00805f9b34fb": CTW3_ADVERTISEMENT, "00000000-0000-1000-8000-00805f9b34fb": CTW3_SCAN_RESPONSE},
+        {"00000000-0000-1000-8000-00805f9b34fb": CTW3_SCAN_RESPONSE, "0000d900-0000-1000-8000-00805f9b34fb": CTW3_ADVERTISEMENT},
+    ],
+    ids=["advertisement first", "scan response first"],
+)
+def test_the_model_byte_does_not_depend_on_the_packet_order(service_data):
+    assert Utils.model_byte(service_data) == 0xDF
+    device = Device(ADDRESS)
+    ble = MagicMock()
+    ble.connectiondata = {
+        ADDRESS: SimpleNamespace(
+            name="Petkit_CTW3", details={"props": {"RSSI": -60, "ServiceData": service_data}}
+        )
+    }
+    Commands(ble_manager=ble, device=device, logger=logging.getLogger("test")).init_device_data()
+    assert (device.name, device.device_type) == ("Petkit_CTW3", 24)
+
+
+def test_a_model_byte_in_the_table_wins_over_one_that_is_not():
+    service_data = {"a": bytes([0, 0, 0, 0, 0, 99]), "b": bytes([0, 0, 0, 0, 0, 214])}
+    assert Utils.model_byte(service_data) == 214
+    assert Utils.model_byte({"a": bytes([0, 0, 0, 0, 0, 99])}) == 99
+    assert Utils.model_byte({"a": b"\x01\x02", "b": bytes(4)}) is None
+
+
+def test_the_advertised_name_wins_when_the_model_byte_has_another_layout():
+    """A byte read from the wrong place must not turn a CTW3 into a CTW2."""
+    assert Utils.get_device_properties(217, "Petkit_CTW3")["name"] == "Petkit_CTW3"
+    assert Utils.get_device_properties(223, "Petkit_CTW2")["name"] == "Petkit_CTW2"
+    # Same layout: the byte tells the variant, which the name may not.
+    assert Utils.get_device_properties(246, "Petkit_CTW3")["name"] == "Petkit_CTW3_2"
+    assert Utils.get_device_properties(214, "Petkit_W5")["name"] == "Petkit_W4X"
+
+
+async def test_a_ctw3_heard_scan_response_first_is_identified_as_a_ctw3(hass, loaded_entry):
+    coordinator = hass.data[DOMAIN][loaded_entry.entry_id]
+    advertisement = SimpleNamespace(
+        name="Petkit_CTW3", address=ADDRESS, rssi=-60,
+        service_data={"00000000-0000-1000-8000-00805f9b34fb": CTW3_SCAN_RESPONSE, "0000d900-0000-1000-8000-00805f9b34fb": CTW3_ADVERTISEMENT},
+    )
+    with patch(f"{ADAPTER}.bluetooth.async_discovered_service_info", return_value=[advertisement]):
+        await coordinator.ble_manager.scan()
+    assert coordinator._identify_model()
+    assert coordinator.is_ctw3
+    assert loaded_entry.data[CONF_MODEL_NAME] == "Petkit_CTW3"
+
+
 # -- Values shown to the user -------------------------------------------------
 
 

@@ -3,6 +3,21 @@ import time
 import math
 from datetime import datetime, timezone
 
+# Fountain models by the model byte of their advertisement.
+DEVICE_MAPPING = {
+    205: {"name": "Petkit_W5C", "alias": "W5C", "product_name": "Eversweet Mini", "device_type": 14, "type_code": 2},
+    206: {"name": "Petkit_W5", "alias": "W5", "product_name": "Eversweet Mini", "device_type": 14, "type_code": 1},
+    213: {"name": "Petkit_W5N", "alias": "W5N", "product_name": "Eversweet Mini", "device_type": 14, "type_code": 3},
+    214: {"name": "Petkit_W4X", "alias": "W4X", "product_name": "Eversweet 3 Pro", "device_type": 14, "type_code": 4},
+    217: {"name": "Petkit_CTW2", "alias": "CTW2", "product_name": "Eversweet Solo 2", "device_type": 14, "type_code": 5},
+    223: {"name": "Petkit_CTW3", "alias": "W5", "product_name": "Eversweet Max", "device_type": 24, "type_code": 1},
+    228: {"name": "Petkit_W4XUVC", "alias": "W4X", "product_name": "Eversweet 3 Pro (UVC)", "device_type": 14, "type_code": 6},
+    246: {"name": "Petkit_CTW3_2", "alias": "W5", "product_name": "Eversweet Max", "device_type": 24, "type_code": 1},
+    247: {"name": "Petkit_CTW3_100", "alias": "W5C", "product_name": "Eversweet Max 2", "device_type": 24, "type_code": 2},
+    248: {"name": "Petkit_CTW3UV", "alias": "W5N", "product_name": "Eversweet Max", "device_type": 24, "type_code": 3},
+    249: {"name": "Petkit_CTW3UV_100", "alias": "W4X", "product_name": "Eversweet Max 2", "device_type": 24, "type_code": 4},
+}
+
 class Utils:
 
     @staticmethod
@@ -58,12 +73,21 @@ class Utils:
         return [b for b in byte_array]
         
     @staticmethod
-    def combine_byte_arrays(byte_arrays_dict: dict) -> bytearray:
-        combined_array = bytearray()
-        for byte_array in byte_arrays_dict.values():
-            combined_array.extend(byte_array)
-        return combined_array
-    
+    def model_byte(service_data: dict) -> int | None:
+        """The model byte of an advertisement's service data, or None.
+
+        The fountain sends it at index 5 of a block of at least six bytes. Its
+        scan response can carry a second, shorter block, and Home Assistant
+        keeps the blocks in the order they arrived. So each block is read on
+        its own: in the blocks joined, index 5 can be a byte of the Bluetooth
+        address. A byte in the model table wins over one that is not.
+        """
+        candidates = [bytes(value)[5] for value in service_data.values() if len(value) > 5]
+        for candidate in candidates:
+            if candidate in DEVICE_MAPPING:
+                return candidate
+        return candidates[0] if candidates else None
+
     @staticmethod
     def pad_array(data, target_length):
         return [0] * (target_length - len(data)) + data
@@ -209,28 +233,21 @@ class Utils:
     
     @staticmethod
     def get_device_properties(device_integer_identifier, advertised_name=None):
-        device_mapping = {
-            205: {"name": "Petkit_W5C", "alias": "W5C", "product_name": "Eversweet Mini", "device_type": 14, "type_code": 2},
-            206: {"name": "Petkit_W5", "alias": "W5", "product_name": "Eversweet Mini", "device_type": 14, "type_code": 1},
-            213: {"name": "Petkit_W5N", "alias": "W5N", "product_name": "Eversweet Mini", "device_type": 14, "type_code": 3},
-            214: {"name": "Petkit_W4X", "alias": "W4X", "product_name": "Eversweet 3 Pro", "device_type": 14, "type_code": 4},
-            217: {"name": "Petkit_CTW2", "alias": "CTW2", "product_name": "Eversweet Solo 2", "device_type": 14, "type_code": 5},
-            223: {"name": "Petkit_CTW3", "alias": "W5", "product_name": "Eversweet Max", "device_type": 24, "type_code": 1},
-            228: {"name": "Petkit_W4XUVC", "alias": "W4X", "product_name": "Eversweet 3 Pro (UVC)", "device_type": 14, "type_code": 6},
-            246: {"name": "Petkit_CTW3_2", "alias": "W5", "product_name": "Eversweet Max", "device_type": 24, "type_code": 1},
-            247: {"name": "Petkit_CTW3_100", "alias": "W5C", "product_name": "Eversweet Max 2", "device_type": 24, "type_code": 2},
-            248: {"name": "Petkit_CTW3UV", "alias": "W5N", "product_name": "Eversweet Max", "device_type": 24, "type_code": 3},
-            249: {"name": "Petkit_CTW3UV_100", "alias": "W4X", "product_name": "Eversweet Max 2", "device_type": 24, "type_code": 4}
-        }
+        by_byte = DEVICE_MAPPING.get(device_integer_identifier)
+        # The fountain advertises its model as its name too (Petkit_CTW3_100, ...).
+        by_name = next(
+            (p for p in DEVICE_MAPPING.values() if p["name"] == advertised_name), None
+        )
 
-        if device_integer_identifier in device_mapping:
-            return device_mapping[device_integer_identifier]
-
-        # No usable model byte: the fountain advertises its model as its name
-        # too (Petkit_CTW3_100, ...), so try that before giving up.
-        for properties in device_mapping.values():
-            if properties["name"] == advertised_name:
-                return properties
+        if by_byte and by_name and by_byte["device_type"] != by_name["device_type"]:
+            # The two disagree on the frame layout. The name is sent as it is,
+            # while a byte read from the wrong place can still look like a
+            # model: a CTW3 read as a CTW2 is parsed with the W4/W5 layout.
+            return dict(by_name)
+        if by_byte:
+            return dict(by_byte)
+        if by_name:
+            return dict(by_name)
 
         # Unknown model. Keeping the advertised name keeps a CTW3 recognisable
         # by it, so it is not parsed with the W4/W5 layout.
