@@ -389,11 +389,7 @@ class PetkitBLECoordinator(ActiveBluetoothProcessorCoordinator[PetkitBLEData]):
         name = getattr(connection, "name", None)
         model_byte = None
         if connection is not None:
-            model_bytes = Utils.combine_byte_arrays(
-                connection.details["props"]["ServiceData"]
-            )
-            if len(model_bytes) > 5:
-                model_byte = model_bytes[5]
+            model_byte = Utils.model_byte(connection.details["props"]["ServiceData"])
         advertised = Utils.get_device_properties(model_byte, name)
 
         if advertised["device_type"] or is_supported_device_name(name):
